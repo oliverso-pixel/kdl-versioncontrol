@@ -56,6 +56,12 @@ const DeviceMonitoringV2 = () => {
   const [selectedBranchName, setSelectedBranchName] = useState('');
   const [editingConfigAppId, setEditingConfigAppId] = useState(null);
   const [currentConfigText, setCurrentConfigText] = useState('{}');
+  // Server-side updated_at we most recently loaded into the textarea (so the
+  // user sees "this config dates from…"). Separate `pendingUpdatedAt` tracks
+  // what the latest poll reported — if the device pushed back new values,
+  // this moves ahead of `currentConfigUpdatedAt` and we offer a reload.
+  const [currentConfigUpdatedAt, setCurrentConfigUpdatedAt] = useState(null);
+  const [pendingUpdatedAt, setPendingUpdatedAt] = useState(null);
 
   // Modal 狀態
   const [selectedDevice, setSelectedDevice] = useState(null);
@@ -123,17 +129,48 @@ const DeviceMonitoringV2 = () => {
   const handleManageConfig = async (appId) => {
     if (editingConfigAppId === appId) {
       setEditingConfigAppId(null);
+      setCurrentConfigUpdatedAt(null);
+      setPendingUpdatedAt(null);
       return;
     }
     setEditingConfigAppId(appId);
     setCurrentConfigText('載入中...');
+    setCurrentConfigUpdatedAt(null);
+    setPendingUpdatedAt(null);
     try {
       const res = await api.getDeviceAppConfig(selectedDevice.android_id, appId);
       setCurrentConfigText(JSON.stringify(res.config || {}, null, 2));
+      setCurrentConfigUpdatedAt(res.updated_at || null);
+      setPendingUpdatedAt(res.updated_at || null);
     } catch (err) {
       setCurrentConfigText('{}');
     }
   };
+
+  // Re-fetch config and overwrite the textarea; used by the "有新值" badge.
+  const reloadCurrentConfig = async () => {
+    if (!editingConfigAppId || !selectedDevice) return;
+    try {
+      const res = await api.getDeviceAppConfig(selectedDevice.android_id, editingConfigAppId);
+      setCurrentConfigText(JSON.stringify(res.config || {}, null, 2));
+      setCurrentConfigUpdatedAt(res.updated_at || null);
+      setPendingUpdatedAt(res.updated_at || null);
+    } catch (_) {}
+  };
+
+  // While the editor is open, poll the server every 5 seconds. If device
+  // pushback has advanced `updated_at` past what we loaded, surface a banner
+  // so the admin can choose to overwrite their edits or keep typing.
+  useEffect(() => {
+    if (!editingConfigAppId || !selectedDevice) return;
+    const id = setInterval(async () => {
+      try {
+        const res = await api.getDeviceAppConfig(selectedDevice.android_id, editingConfigAppId);
+        setPendingUpdatedAt(res.updated_at || null);
+      } catch (_) {}
+    }, 5_000);
+    return () => clearInterval(id);
+  }, [editingConfigAppId, selectedDevice]);
 
   // 把 Domain 預設值注入目前編輯中的 JSON（只覆蓋 api_domain / ws_domain，其餘欄位保留）
   const applyDomainPreset = (presetKey) => {
@@ -1112,10 +1149,17 @@ const DeviceMonitoringV2 = () => {
                         {editingConfigAppId === app.app_id && (
                           <div className="mt-3 border-t pt-3 border-gray-200">
                             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-2 gap-2">
-                              <span className="text-xs font-semibold text-gray-600">編輯 Config (JSON格式):</span>
+                              <div className="flex flex-col gap-0.5">
+                                <span className="text-xs font-semibold text-gray-600">編輯 Config (JSON格式):</span>
+                                <span className="text-[11px] text-slate-500">
+                                  最後同步：{currentConfigUpdatedAt
+                                    ? new Date(currentConfigUpdatedAt).toLocaleString('zh-HK', { hour12: false })
+                                    : '尚未同步'}
+                                </span>
+                              </div>
                               <div className="flex gap-2 w-full sm:w-auto">
                                 <button
-                                  onClick={() => setEditingConfigAppId(null)}
+                                  onClick={() => { setEditingConfigAppId(null); setCurrentConfigUpdatedAt(null); setPendingUpdatedAt(null); }}
                                   className="flex-1 sm:flex-none text-xs px-3 py-1.5 border rounded hover:bg-gray-100"
                                 >
                                   取消
@@ -1128,6 +1172,20 @@ const DeviceMonitoringV2 = () => {
                                 </button>
                               </div>
                             </div>
+
+                            {pendingUpdatedAt && pendingUpdatedAt !== currentConfigUpdatedAt && (
+                              <div className="mb-2 flex items-center justify-between gap-2 bg-amber-50 border border-amber-200 text-amber-800 text-xs rounded p-2">
+                                <span>
+                                  設備已於 {new Date(pendingUpdatedAt).toLocaleString('zh-HK', { hour12: false })} 回推新設定，textarea 內的內容可能已過時。
+                                </span>
+                                <button
+                                  onClick={reloadCurrentConfig}
+                                  className="shrink-0 px-2 py-1 bg-amber-600 text-white rounded hover:bg-amber-700"
+                                >
+                                  重新載入
+                                </button>
+                              </div>
+                            )}
 
                             {/* MDMApp 專用：Pro / Dev Domain 快捷鈕 */}
                             {app.app_id === MDM_APP_ID && (() => {

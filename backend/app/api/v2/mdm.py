@@ -741,6 +741,8 @@ async def device_websocket(
                 reported_app_ids = {app['app_id'] for app in apps_list}
                 # (app_model, reported_version_code, branch) 之後用於比對是否需要派送更新
                 pending_update_checks: List[tuple] = []
+                # (app_id, default_config) 新補齊預設設定的第三方 App，commit 後自動補推
+                newly_seeded_configs: List[tuple] = []
 
                 for app_data in apps_list:
                     app_model = db.query(Application).filter(Application.app_id == app_data['app_id']).first()
@@ -771,11 +773,13 @@ async def device_websocket(
                         {"d_id": device.id, "a_id": app_model.app_id}
                     ).first()
                     if not existing_config and app_model.default_config:
-                        db.execute(
-                            text("""INSERT INTO device_app_configs (device_id, app_id, config_data, updated_at)
+                        seed_res = db.execute(
+                            text("""INSERT IGNORE INTO device_app_configs (device_id, app_id, config_data, updated_at)
                                VALUES (:d_id, :a_id, :conf, NOW())"""),
                             {"d_id": device.id, "a_id": app_model.app_id, "conf": json.dumps(app_model.default_config)}
                         )
+                        if seed_res.rowcount > 0 and app_model.app_id != "com.kowloondairy.mdmapp":
+                            newly_seeded_configs.append((app_model.app_id, app_model.default_config))
 
                     if branch_model:
                         pending_update_checks.append((app_model, app_data['version_code'], branch_model))
@@ -829,6 +833,16 @@ async def device_websocket(
                     await queue_or_send_command(db, device, payload)
                     logger.info(f"🚀 [sync_apps 補推] {android_id} | {app_model.app_id} "
                                 f"{reported_vc} → {latest.version_code} (branch={branch_model.branch_name})")
+
+                for target_app_id, default_cfg in newly_seeded_configs:
+                    cfg_payload = {
+                        "task_id": f"cfg_init_{int(get_hkt_now().timestamp()*1000)}_{device.id}_{target_app_id}",
+                        "action": "update_config",
+                        "target_app": target_app_id,
+                        "data": default_cfg,
+                    }
+                    await queue_or_send_command(db, device, cfg_payload)
+                    logger.info(f"🚀 [sync_apps 預設設定補推] {android_id} | {target_app_id}")
 
                 await websocket.send_json({"type": "sync_apps_ack", "status": "success"})
 
@@ -922,7 +936,7 @@ async def device_websocket(
                         
                         if not existing_config and app_model.default_config:
                             db.execute(
-                                text("""INSERT INTO device_app_configs (device_id, app_id, config_data, updated_at) 
+                                text("""INSERT IGNORE INTO device_app_configs (device_id, app_id, config_data, updated_at) 
                                    VALUES (:d_id, :a_id, :conf, NOW())"""),
                                 {
                                     "d_id": device.id, 
@@ -1517,16 +1531,23 @@ async def get_device_app_config(
     token_payload: dict = Depends(verify_token)
 ):
 
-    """[Web Panel] 取得指定設備的指定 App 設定"""
+    """[Web Panel] 取得指定設備的指定 App 設定 (附 updated_at 供同步 badge 顯示)"""
 
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
-        
-    query = text("SELECT config_data FROM device_app_configs WHERE device_id = :d_id AND app_id = :a_id")
-    result = db.execute(query, {"d_id": device.id, "a_id": app_id}).first()
-    
-    return {"status": "success", "config": json.loads(result[0]) if result else {}}
+
+    query = text(
+        "SELECT config_data, updated_at FROM device_app_configs "
+        "WHERE device_id = :d_id AND app_id = :a_id"
+    )
+    row = db.execute(query, {"d_id": device.id, "a_id": app_id}).first()
+
+    return {
+        "status": "success",
+        "config": json.loads(row[0]) if row else {},
+        "updated_at": row[1].isoformat() if row and row[1] is not None else None,
+    }
 
 @router.post("/admin/devices/{android_id}/configs/{target_app_id}")
 async def update_device_app_config(
@@ -1588,20 +1609,6 @@ async def update_device_app_config(
         "message": "Config saved and push attempted"
     }
 
-# @router.get("/devices/{android_id}/sync-configs")
-# async def device_pull_configs(android_id: str, api_key: str, db: Session = Depends(get_db)):
-
-#     """[App 端] MDM App 開機或重連時，主動拉取所有屬於此設備的 Config"""
-
-#     device = db.query(Device).filter(and_(Device.android_id == android_id, Device.device_api_key == api_key)).first()
-#     if not device:
-#         raise HTTPException(status_code=401, detail="Unauthorized")
-        
-#     configs = db.execute(text("SELECT app_id, config_data FROM device_app_configs WHERE device_id = :d_id"), {"d_id": device.id}).fetchall()
-    
-#     result = {row.app_id: json.loads(row.config_data) for row in configs}
-#     return {"status": "success", "configs": result}
-
 @router.get("/devices/{android_id}/configs/{app_id}")
 async def device_get_specific_app_config(
     android_id: str, 
@@ -1616,5 +1623,21 @@ async def device_get_specific_app_config(
         
     query = text("SELECT config_data FROM device_app_configs WHERE device_id = :d_id AND app_id = :a_id")
     result = db.execute(query, {"d_id": device.id, "a_id": app_id}).first()
-    
-    return {"status": "success", "config": json.loads(result[0]) if result else {}}
+    if result and result[0]:
+        return {"status": "success", "config": json.loads(result[0])}
+
+    app_model = db.query(Application).filter(Application.app_id == app_id).first()
+    if app_model and app_model.default_config:
+        db.execute(
+            text("""INSERT IGNORE INTO device_app_configs (device_id, app_id, config_data, updated_at)
+               VALUES (:d_id, :a_id, :conf, NOW())"""),
+            {"d_id": device.id, "a_id": app_id, "conf": json.dumps(app_model.default_config)}
+        )
+        db.commit()
+        latest = db.execute(query, {"d_id": device.id, "a_id": app_id}).first()
+        return {
+            "status": "success",
+            "config": json.loads(latest[0]) if latest and latest[0] else app_model.default_config
+        }
+
+    return {"status": "success", "config": {}}
