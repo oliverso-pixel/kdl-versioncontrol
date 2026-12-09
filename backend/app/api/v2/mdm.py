@@ -206,7 +206,8 @@ ws_manager = DeviceWSManager()
 
 async def queue_or_send_command(
     db: Session, device: Device, payload: dict,
-    *, dedup: bool = True, expires_in_seconds: int = 7 * 24 * 3600
+    *, dedup: bool = True, expires_in_seconds: int = 7 * 24 * 3600,
+    wait_for_ack: bool = False
 ) -> bool:
     """
     嘗試即時透過 WS 推送；若裝置離線，就落入 device_pending_commands，
@@ -214,59 +215,74 @@ async def queue_or_send_command(
 
     - dedup=True：同一 device × action × target_app 只保留最新一筆 pending，
       舊的直接標 delivered 作廢，避免堆積多個版本更新指令。
+    - wait_for_ack=True：先入列再發送，且不因 send_command 成功就標 delivered，
+      直到收到 command_result (completed/failed) 才標 delivered；確保半開連線
+      掉包時重連會自動重試。
     - 回傳：是否即時派送成功。
     """
     task_id = payload.get("task_id") or f"cmd_{int(get_hkt_now().timestamp()*1000)}_{device.id}"
     payload["task_id"] = task_id
+
+    target_app = payload.get("target_app")
+    action = payload.get("action", "unknown")
+
+    def _enqueue_pending() -> None:
+        try:
+            if dedup:
+                db.execute(text("""
+                    UPDATE device_pending_commands
+                    SET delivered_at = NOW()
+                    WHERE device_id = :d_id
+                      AND action = :act
+                      AND (target_app <=> :tgt)
+                      AND delivered_at IS NULL
+                """), {"d_id": device.id, "act": action, "tgt": target_app})
+
+            db.execute(text("""
+                INSERT INTO device_pending_commands
+                    (device_id, task_id, action, target_app, payload, created_at, expires_at)
+                VALUES
+                    (:d_id, :t_id, :act, :tgt, :pl, NOW(),
+                     DATE_ADD(NOW(), INTERVAL :exp SECOND))
+            """), {
+                "d_id": device.id,
+                "t_id": task_id,
+                "act": action,
+                "tgt": target_app,
+                "pl": json.dumps(payload, ensure_ascii=False),
+                "exp": expires_in_seconds,
+            })
+            db.commit()
+        except Exception as e:
+            db.rollback()
+            logger.error(f"❌ [佇列入列失敗] {device.android_id} | {action}: {e}")
+
+    if wait_for_ack:
+        _enqueue_pending()
+        pushed = await ws_manager.send_command(device.android_id, payload)
+        if not pushed:
+            logger.info(f"📦 [佇列入列] 設備離線，指令已暫存 | {device.android_id} | {action} | task={task_id}")
+        return pushed
 
     pushed = await ws_manager.send_command(device.android_id, payload)
     if pushed:
         return True
 
     # 離線 → 入佇列
-    target_app = payload.get("target_app")
-    action = payload.get("action", "unknown")
-    try:
-        if dedup:
-            db.execute(text("""
-                UPDATE device_pending_commands
-                SET delivered_at = NOW()
-                WHERE device_id = :d_id
-                  AND action = :act
-                  AND (target_app <=> :tgt)
-                  AND delivered_at IS NULL
-            """), {"d_id": device.id, "act": action, "tgt": target_app})
-
-        db.execute(text("""
-            INSERT INTO device_pending_commands
-                (device_id, task_id, action, target_app, payload, created_at, expires_at)
-            VALUES
-                (:d_id, :t_id, :act, :tgt, :pl, NOW(),
-                 DATE_ADD(NOW(), INTERVAL :exp SECOND))
-        """), {
-            "d_id": device.id,
-            "t_id": task_id,
-            "act": action,
-            "tgt": target_app,
-            "pl": json.dumps(payload, ensure_ascii=False),
-            "exp": expires_in_seconds,
-        })
-        db.commit()
-        logger.info(f"📦 [佇列入列] 設備離線，指令已暫存 | {device.android_id} | {action} | task={task_id}")
-    except Exception as e:
-        db.rollback()
-        logger.error(f"❌ [佇列入列失敗] {device.android_id} | {action}: {e}")
+    _enqueue_pending()
+    logger.info(f"📦 [佇列入列] 設備離線，指令已暫存 | {device.android_id} | {action} | task={task_id}")
     return False
 
 
 async def flush_pending_commands(db: Session, device: Device) -> int:
     """
     裝置 WS 連線成功後呼叫一次。
-    依 created_at 順序派送未過期、未送達的指令；送出一筆就標 delivered。
+    依 created_at 順序派送未過期、未送達的指令；
+    `update_config` 保留待 ACK 狀態直到裝置回報 completed/failed，其餘送出即標 delivered。
     回傳：實際派送成功的筆數。
     """
     rows = db.execute(text("""
-        SELECT id, task_id, payload
+        SELECT id, task_id, action, payload
         FROM device_pending_commands
         WHERE device_id = :d_id
           AND delivered_at IS NULL
@@ -278,6 +294,7 @@ async def flush_pending_commands(db: Session, device: Device) -> int:
         return 0
 
     sent = 0
+    dirty = False
     for row in rows:
         try:
             cmd = json.loads(row.payload)
@@ -285,21 +302,25 @@ async def flush_pending_commands(db: Session, device: Device) -> int:
             # 壞資料直接標作廢
             db.execute(text("UPDATE device_pending_commands SET delivered_at = NOW() WHERE id = :id"),
                        {"id": row.id})
+            dirty = True
             continue
 
         ok = await ws_manager.send_command(device.android_id, cmd)
         if not ok:
             # 當下又斷了，停止繼續 flush
             break
-        db.execute(text("""
-            UPDATE device_pending_commands
-            SET delivered_at = NOW()
-            WHERE id = :id
-        """), {"id": row.id})
         sent += 1
+        if row.action != "update_config":
+            db.execute(text("""
+                UPDATE device_pending_commands
+                SET delivered_at = NOW()
+                WHERE id = :id
+            """), {"id": row.id})
+            dirty = True
 
-    if sent:
+    if dirty:
         db.commit()
+    if sent:
         logger.info(f"📤 [佇列補派] 設備 {device.android_id} 上線補送 {sent} 筆指令")
     return sent
 
@@ -341,6 +362,10 @@ async def device_websocket(
             "device_model": device.device_model,
             "timestamp": get_hkt_now().isoformat()
         })
+        try:
+            await flush_pending_commands(db, device)
+        except Exception as e:
+            logger.error(f"❌ [佇列補派異常] {android_id}: {e}")
     except Exception:
         logger.exception(f"❌ [MDM WS] 連線初始化失敗 | 設備: {android_id}")
         try:
@@ -803,6 +828,15 @@ async def device_websocket(
                             text("DELETE FROM device_app_configs WHERE device_id = :d_id AND app_id = :app_id"),
                             {"d_id": device.id, "app_id": row.app_id}
                         )
+                        db.execute(
+                            text("""UPDATE device_pending_commands
+                               SET delivered_at = NOW()
+                               WHERE device_id = :d_id
+                                 AND action = 'update_config'
+                                 AND target_app = :app_id
+                                 AND delivered_at IS NULL"""),
+                            {"d_id": device.id, "app_id": row.app_id}
+                        )
                         logger.info(f"🗑️ [MDM WS App 卸載] 設備 {android_id} 已移除 App: {row.app_id}，相關設定已清除")
 
                 db.commit()
@@ -841,7 +875,7 @@ async def device_websocket(
                         "target_app": target_app_id,
                         "data": default_cfg,
                     }
-                    await queue_or_send_command(db, device, cfg_payload)
+                    await queue_or_send_command(db, device, cfg_payload, wait_for_ack=True)
                     logger.info(f"🚀 [sync_apps 預設設定補推] {android_id} | {target_app_id}")
 
                 await websocket.send_json({"type": "sync_apps_ack", "status": "success"})
@@ -972,6 +1006,14 @@ async def device_websocket(
                             "act": action,
                             "res": json.dumps(result_data, ensure_ascii=False)
                         })
+                        if status in ("completed", "failed"):
+                            db.execute(text("""
+                                UPDATE device_pending_commands
+                                SET delivered_at = NOW()
+                                WHERE device_id = :d_id
+                                  AND task_id = :t_id
+                                  AND delivered_at IS NULL
+                            """), {"d_id": device.id, "t_id": task_id})
                         db.commit()
                         logger.info(f"📝 [MDM WS 指令回報] 設備 {android_id} | 任務 {task_id} ({action}) | 狀態: {status}")
                         
@@ -1167,6 +1209,119 @@ async def get_device_command_result(
         for r in rows
     ]
     return {"task_id": task_id, "count": len(results), "results": results}
+
+
+_INPUT_COMMAND_ACTIONS = (
+    "DC_touch_event",
+    "DC_key_event",
+    "DC_input_text",
+    "DC_swipe",
+    "DC_gesture",
+)
+
+
+def _safe_parse_json(raw):
+    if raw is None:
+        return None
+    if isinstance(raw, (dict, list)):
+        return raw
+    try:
+        return json.loads(raw)
+    except Exception:
+        return raw
+
+
+@router.get("/admin/devices/{android_id}/command-history")
+async def get_device_command_history(
+    android_id: str,
+    action: Optional[str] = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+    exclude_input: bool = Query(True),
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(verify_token),
+):
+    """[Web Panel] 查詢指定設備的指令執行歷史與待派送/待 ACK 佇列"""
+    device = db.query(Device).filter(Device.android_id == android_id).first()
+    if not device:
+        raise HTTPException(status_code=404, detail="Device not found")
+
+    where_clauses = ["device_id = :d_id"]
+    params = {"d_id": device.id, "lim": limit}
+
+    if action:
+        where_clauses.append("action = :act")
+        params["act"] = action
+    elif exclude_input:
+        placeholders = ", ".join(f":ex_{i}" for i in range(len(_INPUT_COMMAND_ACTIONS)))
+        where_clauses.append(f"action NOT IN ({placeholders})")
+        for i, act_name in enumerate(_INPUT_COMMAND_ACTIONS):
+            params[f"ex_{i}"] = act_name
+
+    where_sql = " AND ".join(where_clauses)
+    rows = db.execute(text(f"""
+        SELECT id, task_id, action, result_data, created_at
+        FROM device_command_results
+        WHERE {where_sql}
+        ORDER BY created_at DESC, id DESC
+        LIMIT :lim
+    """), params).fetchall()
+
+    history = []
+    for r in rows:
+        parsed = _safe_parse_json(r[3])
+        status = parsed.get("status") if isinstance(parsed, dict) else None
+        history.append({
+            "id": r[0],
+            "task_id": r[1],
+            "action": r[2],
+            "status": status,
+            "result_data": parsed,
+            "created_at": r[4].isoformat() if r[4] is not None else None,
+        })
+
+    pending = []
+    try:
+        pending_rows = db.execute(text("""
+            SELECT id, task_id, action, target_app, payload, created_at, expires_at
+            FROM device_pending_commands
+            WHERE device_id = :d_id
+              AND delivered_at IS NULL
+              AND (expires_at IS NULL OR expires_at > NOW())
+            ORDER BY created_at DESC
+            LIMIT 50
+        """), {"d_id": device.id}).fetchall()
+        pending = [
+            {
+                "id": p[0],
+                "task_id": p[1],
+                "action": p[2],
+                "target_app": p[3],
+                "payload": _safe_parse_json(p[4]),
+                "created_at": p[5].isoformat() if p[5] is not None else None,
+                "expires_at": p[6].isoformat() if p[6] is not None else None,
+            }
+            for p in pending_rows
+        ]
+    except Exception as e:
+        logger.warning(f"讀取 device_pending_commands 略過 ({android_id}): {e}")
+
+    action_rows = db.execute(text("""
+        SELECT DISTINCT action
+        FROM device_command_results
+        WHERE device_id = :d_id
+        ORDER BY action ASC
+    """), {"d_id": device.id}).fetchall()
+    actions = [a[0] for a in action_rows if a[0]]
+
+    return {
+        "status": "success",
+        "android_id": android_id,
+        "count": len(history),
+        "history": history,
+        "pending_count": len(pending),
+        "pending": pending,
+        "actions": actions,
+    }
 
 # ----------------- Enterprise App Store Endpoints ----------------- #
 
@@ -1580,7 +1735,8 @@ async def update_device_app_config(
         "target_app": target_app_id,
         "data": config_data,
     }
-    pushed = await ws_manager.send_command(android_id, payload)
+    # 透過 queue_or_send_command 發送：線上即推播，離線或半開掉包則重連自動重試直到 ACK
+    pushed = await queue_or_send_command(db, device, payload, wait_for_ack=True)
 
     # 寫入指令歷史，方便追蹤是否成功推送
     try:

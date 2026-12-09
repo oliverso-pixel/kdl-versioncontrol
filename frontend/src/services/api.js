@@ -286,6 +286,13 @@ class ApiService {
   async getDeviceCommandResult(androidId, taskId) {
     return this.request(`/api/v2/admin/devices/${androidId}/command-result/${encodeURIComponent(taskId)}`);
   }
+  async getDeviceCommandHistory(androidId, { action = '', limit = 50, excludeInput = true } = {}) {
+    const params = new URLSearchParams();
+    if (action) params.append('action', action);
+    params.append('limit', String(limit));
+    params.append('exclude_input', excludeInput ? 'true' : 'false');
+    return this.request(`/api/v2/admin/devices/${encodeURIComponent(androidId)}/command-history?${params.toString()}`);
+  }
   async getDeviceInstalledApps(androidId) {
     return this.request(`/api/v2/admin/devices/${androidId}/installed-apps`);
   }

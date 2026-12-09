@@ -1,6 +1,6 @@
 // frontend/src/components/Devices/DeviceMonitoring.jsx
 import React, { useState, useEffect, useRef } from 'react';
-import { Search, Smartphone, Battery, MapPin, Key, Cpu, RotateCcw, DownloadCloud, Settings as SettingsIcon, History, Volume2, VolumeX, Edit, ShieldOff, Shield, Trash2, Power, Navigation, Clock, Lock, Wifi, Database } from 'lucide-react';
+import { Search, Smartphone, Battery, MapPin, Key, Cpu, RotateCcw, RefreshCw, DownloadCloud, Settings as SettingsIcon, History, Volume2, VolumeX, Edit, ShieldOff, Shield, Trash2, Power, Navigation, Clock, Lock, Wifi, Database } from 'lucide-react';
 import api from '../../services/api';
 import DatePicker from "react-datepicker";
 import "react-datepicker/dist/react-datepicker.css";
@@ -95,6 +95,15 @@ const DeviceMonitoringV2 = () => {
   const [getDataBusy, setGetDataBusy] = useState(false);
   const [getDataResult, setGetDataResult] = useState(null);
   const [getDataError, setGetDataError] = useState(null);
+
+  // 指令執行紀錄狀態
+  const [commandHistory, setCommandHistory] = useState([]);
+  const [pendingCommands, setPendingCommands] = useState([]);
+  const [commandActions, setCommandActions] = useState([]);
+  const [commandFilterAction, setCommandFilterAction] = useState('');
+  const [excludeInputCommands, setExcludeInputCommands] = useState(true);
+  const [loadingCommandHistory, setLoadingCommandHistory] = useState(false);
+  const [expandedCommandId, setExpandedCommandId] = useState(null);
   
   useEffect(() => {
     fetchDevices();
@@ -207,9 +216,12 @@ const DeviceMonitoringV2 = () => {
     }
     
     try {
-      await api.updateDeviceAppConfig(selectedDevice.android_id, editingConfigAppId, jsonObject);
+      const targetAid = selectedDevice.android_id;
+      await api.updateDeviceAppConfig(targetAid, editingConfigAppId, jsonObject);
       alert('✅ 設定已成功儲存！若設備在線上，已同步發送即時更新指令。');
       setEditingConfigAppId(null);
+      fetchCommandHistory(targetAid);
+      setTimeout(() => fetchCommandHistory(targetAid), 1500);
     } catch (e) {
       alert('❌ API 儲存失敗：' + (e.message || '伺服器錯誤'));
       console.error('Update config error:', e);
@@ -262,6 +274,76 @@ const DeviceMonitoringV2 = () => {
     return () => { cancelled = true; };
   }, [selectedAndroidId, selectedDate]);
 
+  const fetchCommandHistory = async (
+    androidId,
+    actionFilter = commandFilterAction,
+    excludeInput = excludeInputCommands
+  ) => {
+    if (!androidId) return;
+    setLoadingCommandHistory(true);
+    try {
+      const res = await api.getDeviceCommandHistory(androidId, {
+        action: actionFilter,
+        limit: 50,
+        excludeInput,
+      });
+      setCommandHistory(Array.isArray(res?.history) ? res.history : []);
+      setPendingCommands(Array.isArray(res?.pending) ? res.pending : []);
+      setCommandActions(Array.isArray(res?.actions) ? res.actions : []);
+    } catch (err) {
+      console.error('載入指令紀錄失敗:', err);
+    } finally {
+      setLoadingCommandHistory(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!selectedAndroidId) return;
+    let cancelled = false;
+    setLoadingCommandHistory(true);
+    api.getDeviceCommandHistory(selectedAndroidId, {
+      action: commandFilterAction,
+      limit: 50,
+      excludeInput: excludeInputCommands,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        setCommandHistory(Array.isArray(res?.history) ? res.history : []);
+        setPendingCommands(Array.isArray(res?.pending) ? res.pending : []);
+        setCommandActions(Array.isArray(res?.actions) ? res.actions : []);
+      })
+      .catch((err) => {
+        if (!cancelled) console.error('載入指令紀錄失敗:', err);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingCommandHistory(false);
+      });
+    return () => { cancelled = true; };
+  }, [selectedAndroidId, commandFilterAction, excludeInputCommands]);
+
+  const getCommandStatusBadgeClass = (status) => {
+    switch (status) {
+      case 'completed':
+      case 'success':
+        return 'bg-emerald-100 text-emerald-800 border-emerald-200';
+      case 'failed':
+      case 'offline_failed':
+      case 'rejected':
+        return 'bg-red-100 text-red-800 border-red-200';
+      case 'offline_queued':
+      case 'pending':
+      case 'received':
+      case 'rebooting':
+        return 'bg-amber-100 text-amber-800 border-amber-200';
+      case 'sent':
+      case 'playing':
+      case 'stopped':
+        return 'bg-blue-100 text-blue-800 border-blue-200';
+      default:
+        return 'bg-slate-100 text-slate-700 border-slate-200';
+    }
+  };
+
   // 🔥 新增：關閉控制中心 Modal 時，一併確保螢幕控制視窗關閉，避免殘留連線
   const closeDeviceDetails = () => {
     setShowScreenControl(false);
@@ -270,6 +352,11 @@ const DeviceMonitoringV2 = () => {
     setShowSwitchWifi(false);
     setWifiName('');
     setWifiPassword('');
+    setCommandHistory([]);
+    setPendingCommands([]);
+    setCommandActions([]);
+    setCommandFilterAction('');
+    setExpandedCommandId(null);
     setSelectedDevice(null);
   };
 
@@ -278,8 +365,11 @@ const DeviceMonitoringV2 = () => {
     try {
       const payload = { action, task_id: `task_${Date.now()}`, ...extraData };
       if (action.startsWith('DC_')) payload.target_app = "com.kowloondairy.mdmapp";
-      await api.sendDeviceCommandV2(selectedDevice.android_id, payload);
+      const targetAid = selectedDevice.android_id;
+      await api.sendDeviceCommandV2(targetAid, payload);
       alert('✅ 指令已送出');
+      fetchCommandHistory(targetAid);
+      setTimeout(() => fetchCommandHistory(targetAid), 1500);
     } catch (err) {
       alert('❌ 發送失敗，設備可能處於離線狀態');
     }
@@ -1233,6 +1323,123 @@ const DeviceMonitoringV2 = () => {
                         此設備尚未安裝任何被控端 App
                       </div>
                     )}
+                  </div>
+                )}
+              </div>
+
+              {/* ===== 指令執行紀錄區塊 ===== */}
+              <div className="bg-white p-5 rounded-lg shadow-sm border border-gray-200">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4 border-b pb-2">
+                  <div className="flex items-center gap-2">
+                    <h4 className="font-bold text-gray-800 flex items-center">
+                      <Clock className="w-5 h-5 mr-2 text-indigo-500" /> 指令執行紀錄
+                    </h4>
+                    <span className="text-xs text-slate-500">({commandHistory.length} 筆)</span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={commandFilterAction}
+                      onChange={(e) => setCommandFilterAction(e.target.value)}
+                      className="border border-gray-300 rounded px-2 py-1 text-xs focus:ring-indigo-500"
+                    >
+                      <option value="">全部指令</option>
+                      {commandActions.map((act) => (
+                        <option key={act} value={act}>{act}</option>
+                      ))}
+                    </select>
+
+                    <label className="inline-flex items-center gap-1 text-xs text-gray-600 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={excludeInputCommands}
+                        onChange={(e) => setExcludeInputCommands(e.target.checked)}
+                        className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      隱藏遠端觸控/按鍵
+                    </label>
+
+                    <button
+                      type="button"
+                      onClick={() => fetchCommandHistory(selectedDevice.android_id)}
+                      disabled={loadingCommandHistory}
+                      className="inline-flex items-center gap-1 text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 px-2.5 py-1 rounded border border-slate-300 transition disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${loadingCommandHistory ? 'animate-spin' : ''}`} />
+                      重新整理
+                    </button>
+                  </div>
+                </div>
+
+                {pendingCommands.length > 0 && (
+                  <div className="mb-3 bg-amber-50 border border-amber-200 rounded-md p-3 text-xs text-amber-900">
+                    <div className="font-semibold mb-1">
+                      待補派 / 等待裝置 ACK 佇列 ({pendingCommands.length} 筆)
+                    </div>
+                    <div className="space-y-1">
+                      {pendingCommands.map((p) => (
+                        <div key={p.id} className="flex flex-wrap items-center justify-between gap-2 bg-white/70 px-2 py-1 rounded border border-amber-200/80">
+                          <span className="font-mono font-medium">
+                            {p.action}{p.target_app ? ` · ${p.target_app}` : ''}
+                          </span>
+                          <span className="text-[11px] text-amber-700 font-mono">
+                            {p.task_id} · {p.created_at ? new Date(p.created_at).toLocaleString('zh-HK', { hour12: false }) : ''}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {loadingCommandHistory && commandHistory.length === 0 ? (
+                  <p className="text-gray-500 text-sm">載入指令紀錄中...</p>
+                ) : commandHistory.length === 0 ? (
+                  <div className="text-center py-6 text-gray-400 border-2 border-dashed rounded-lg text-sm">
+                    尚無指令執行紀錄
+                  </div>
+                ) : (
+                  <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
+                    {commandHistory.map((item) => {
+                      const rd = item.result_data && typeof item.result_data === 'object' ? item.result_data : null;
+                      const targetApp = rd?.target_app || rd?.command_payload?.target_app;
+                      const summary = rd?.msg || rd?.message || rd?.reason;
+                      const isExpanded = expandedCommandId === item.id;
+                      return (
+                        <div key={item.id} className="border border-gray-200 rounded-md bg-gray-50/70">
+                          <button
+                            type="button"
+                            onClick={() => setExpandedCommandId(isExpanded ? null : item.id)}
+                            className="w-full text-left px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 hover:bg-gray-100/70 transition"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className={`text-[11px] px-2 py-0.5 rounded-full border font-medium ${getCommandStatusBadgeClass(item.status)}`}>
+                                  {item.status || 'unknown'}
+                                </span>
+                                <span className="font-mono text-xs font-bold text-gray-800">{item.action}</span>
+                                {targetApp && (
+                                  <span className="text-[11px] text-slate-600 font-mono truncate">{targetApp}</span>
+                                )}
+                              </div>
+                              {summary && (
+                                <div className="text-xs text-gray-600 mt-0.5 truncate">{summary}</div>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-gray-500 font-mono shrink-0 sm:text-right">
+                              <div>{item.created_at ? new Date(item.created_at).toLocaleString('zh-HK', { hour12: false }) : ''}</div>
+                              <div className="text-[10px] text-gray-400">{item.task_id}</div>
+                            </div>
+                          </button>
+                          {isExpanded && (
+                            <div className="px-3 pb-2.5 pt-1 border-t border-gray-200">
+                              <pre className="bg-slate-900 text-slate-100 text-[11px] p-2.5 rounded overflow-x-auto whitespace-pre-wrap break-all">
+{JSON.stringify(item.result_data, null, 2)}
+                              </pre>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
