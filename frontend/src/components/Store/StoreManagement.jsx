@@ -22,6 +22,12 @@ const StoreManagement = () => {
   const [isEditingApp, setIsEditingApp] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
+  // 硬刪除確認對話框狀態
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [deleteApkFiles, setDeleteApkFiles] = useState(true);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [isDeleting, setIsDeleting] = useState(false);
+
   // 表單資料狀態
   const [appFormData, setAppFormData] = useState({ app_id: '', name: '', description: '', default_config: '{}'});
   const [branchFormData, setBranchFormData] = useState({ branch_name: '', description: '' });
@@ -231,6 +237,67 @@ const fetchApps = async () => {
     }));
   };
 
+  // ===================== 硬刪除 (頻道 / 版本) 邏輯 =====================
+  const openDeleteBranchModal = (branch) => {
+    const branchId = branch.id ?? rawBranches.find(rb => rb.branch_name === branch.branch_name)?.id;
+    if (!branchId) {
+      alert('找不到頻道 ID，請重新整理頁面後再試');
+      return;
+    }
+    setDeleteApkFiles(true);
+    setDeleteConfirmText('');
+    setDeleteTarget({
+      type: 'branch',
+      branchId,
+      branchName: branch.branch_name,
+      versionCount: (branch.version_history || []).length,
+    });
+  };
+
+  const openDeleteVersionModal = (version, branchName) => {
+    if (!version?.id) {
+      alert('找不到版本 ID，請重新整理頁面後再試');
+      return;
+    }
+    setDeleteApkFiles(true);
+    setDeleteConfirmText('');
+    setDeleteTarget({
+      type: 'version',
+      versionId: version.id,
+      versionName: version.version_name,
+      versionCode: version.version_code,
+      branchName,
+      isScheduledPending: !!version.is_scheduled_pending,
+    });
+  };
+
+  const handleConfirmHardDelete = async () => {
+    if (!deleteTarget) return;
+    if (deleteTarget.type === 'branch' && deleteConfirmText.trim() !== deleteTarget.branchName) {
+      return;
+    }
+
+    setIsDeleting(true);
+    try {
+      if (deleteTarget.type === 'branch') {
+        const res = await api.deleteBranch(deleteTarget.branchId, true, deleteApkFiles);
+        const removedVersions = res.deleted_versions ?? deleteTarget.versionCount;
+        const removedFilesText = deleteApkFiles ? `、${res.deleted_files ?? 0} 個 APK 檔案` : '';
+        alert(`已永久刪除頻道 [${deleteTarget.branchName}]（移除 ${removedVersions} 個版本${removedFilesText}）`);
+      } else {
+        await api.deleteVersion(deleteTarget.versionId, true, deleteApkFiles);
+        alert(`已永久刪除版本 ${deleteTarget.versionName} (code ${deleteTarget.versionCode})`);
+      }
+      setDeleteTarget(null);
+      await openAppDetails(rawApp.app_id);
+      fetchApps();
+    } catch (err) {
+      alert('永久刪除失敗：' + (err.message || '伺服器錯誤'));
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
   // ===================== 渲染詳細頁面 =====================
   if (selectedApp && appDetails && rawApp) {
     return (
@@ -286,8 +353,13 @@ const fetchApps = async () => {
           </div>
         </div>
         
-        {appDetails.branches.map(b => (
-          <div key={b.branch_name} className="bg-white p-6 rounded-lg shadow mb-6 relative overflow-hidden">
+        {(!appDetails.branches || appDetails.branches.length === 0) ? (
+          <div className="bg-white p-8 rounded-lg shadow text-center text-gray-500 border border-dashed border-gray-300 mb-6">
+            目前尚未建立任何發布頻道，請點擊右上方「新增頻道 (Branch)」建立。
+          </div>
+        ) : (
+        appDetails.branches.map(b => (
+          <div key={b.id || b.branch_name} className="bg-white p-6 rounded-lg shadow mb-6 relative overflow-hidden">
             <div className="absolute top-0 left-0 w-2 h-full bg-blue-500"></div>
             
             <div className="flex justify-between items-center mb-4 ml-2">
@@ -297,6 +369,12 @@ const fetchApps = async () => {
                 </h4>
                 <p className="text-sm text-gray-500 mt-1">{b.description}</p>
               </div>
+              <button
+                onClick={() => openDeleteBranchModal(b)}
+                className="bg-red-50 text-red-600 border border-red-200 hover:bg-red-100 px-3 py-1.5 rounded flex items-center text-sm transition"
+              >
+                <Trash2 className="w-4 h-4 mr-1.5" /> 永久刪除頻道
+              </button>
             </div>
             
             {b.latest_version ? (
@@ -364,6 +442,13 @@ const fetchApps = async () => {
                     <button onClick={() => toggleHistory(b.branch_name)} className="bg-gray-200 text-gray-700 hover:bg-gray-300 px-3 py-2 rounded transition text-sm">
                       {expandedHistory[b.branch_name] ? '隱藏歷史紀錄' : '歷史版本紀錄'}
                     </button>
+
+                    <button
+                      onClick={() => openDeleteVersionModal(b.latest_version, b.branch_name)}
+                      className="bg-red-50 text-red-600 border border-red-200 hover:bg-red-100 px-3 py-2 rounded flex items-center transition text-sm"
+                    >
+                      <Trash2 className="w-4 h-4 mr-1"/> 永久刪除版本
+                    </button>
                   </div>
                 </div>
                 <div className="bg-white p-3 rounded border text-sm text-gray-700 whitespace-pre-wrap font-mono">
@@ -382,11 +467,12 @@ const fetchApps = async () => {
                             <th className="px-4 py-2 text-left font-medium text-gray-600">版本號 (Code)</th>
                             <th className="px-4 py-2 text-left font-medium text-gray-600">發布時間</th>
                             <th className="px-4 py-2 text-left font-medium text-gray-600">更新內容</th>
+                            <th className="px-4 py-2 text-right font-medium text-gray-600">操作</th>
                           </tr>
                         </thead>
                         <tbody className="bg-white divide-y divide-gray-200">
                           {b.version_history.slice(1).map((vh, idx) => (
-                            <tr key={idx} className="hover:bg-gray-50">
+                            <tr key={vh.id || idx} className="hover:bg-gray-50">
                               <td className="px-4 py-2 whitespace-nowrap">{vh.version_name}</td>
                               <td className="px-4 py-2 whitespace-nowrap">{vh.version_code}</td>
                               <td className="px-4 py-2 whitespace-nowrap">
@@ -399,6 +485,26 @@ const fetchApps = async () => {
                                 )}
                               </td>
                               <td className="px-4 py-2 min-w-[200px] whitespace-pre-wrap">{vh.release_notes || '-'}</td>
+                              <td className="px-4 py-2 whitespace-nowrap text-right">
+                                <div className="inline-flex items-center gap-2">
+                                  {vh.download_url && (
+                                    <button
+                                      onClick={() => window.open(`${API_BASE}${vh.download_url}`, '_blank')}
+                                      className="text-blue-600 hover:text-blue-800 px-2 py-1 rounded border border-blue-200 bg-blue-50 hover:bg-blue-100 text-xs inline-flex items-center transition"
+                                      title="下載此歷史版本 APK"
+                                    >
+                                      <Download className="w-3.5 h-3.5 mr-1"/> 下載
+                                    </button>
+                                  )}
+                                  <button
+                                    onClick={() => openDeleteVersionModal(vh, b.branch_name)}
+                                    className="text-red-600 hover:text-red-800 px-2 py-1 rounded border border-red-200 bg-red-50 hover:bg-red-100 text-xs inline-flex items-center transition"
+                                    title="永久刪除此版本"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5 mr-1"/> 永久刪除
+                                  </button>
+                                </div>
+                              </td>
                             </tr>
                           ))}
                         </tbody>
@@ -420,7 +526,8 @@ const fetchApps = async () => {
               </div>
             )}
           </div>
-        ))}
+        ))
+        )}
         
         {/* ===================== Modals 區塊 ===================== */}
 
@@ -497,7 +604,7 @@ const fetchApps = async () => {
                   <label className="block text-sm font-medium text-gray-700">選擇發布頻道</label>
                   <select required className="form-select" value={versionFormData.branch_id} onChange={e => setVersionFormData({...versionFormData, branch_id: e.target.value})}>
                     <option value="">請選擇...</option>
-                    {rawBranches.map(b => (
+                    {rawBranches.filter(b => b.is_active !== false).map(b => (
                       <option key={b.id} value={b.id}>{b.branch_name}</option>
                     ))}
                   </select>
@@ -694,6 +801,102 @@ const fetchApps = async () => {
               >
                 完成並關閉
               </button>
+            </div>
+          </div>
+        )}
+
+        {/* 硬刪除確認 Modal (頻道 / 版本) */}
+        {deleteTarget && (
+          <div className="modal-overlay">
+            <div className="modal-container max-w-md border-t-4 border-red-600">
+              <h3 className="text-lg font-bold text-red-700 mb-3 flex items-center">
+                <Trash2 className="w-5 h-5 mr-2" />
+                {deleteTarget.type === 'branch' ? '永久刪除頻道' : '永久刪除版本'}
+              </h3>
+
+              <div className="space-y-3 text-sm text-gray-700">
+                <div className="bg-red-50 border border-red-200 rounded p-3 space-y-1">
+                  <div>
+                    <span className="font-semibold">應用程式：</span>
+                    {appDetails.name} (<span className="font-mono">{appDetails.app_id}</span>)
+                  </div>
+                  <div>
+                    <span className="font-semibold">頻道：</span>
+                    <span className="font-mono">{deleteTarget.branchName}</span>
+                  </div>
+                  {deleteTarget.type === 'branch' ? (
+                    <div>
+                      <span className="font-semibold">影響範圍：</span>
+                      共 <span className="font-bold text-red-700">{deleteTarget.versionCount}</span> 個版本及相關更新日誌
+                    </div>
+                  ) : (
+                    <div>
+                      <span className="font-semibold">目標版本：</span>
+                      <span className="font-mono">
+                        {deleteTarget.versionName} (code {deleteTarget.versionCode})
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <p className="text-red-600 font-semibold">
+                  ⚠️ 此操作會直接從資料庫移除記錄且無法復原！
+                  {deleteTarget.type === 'branch' && '該頻道下的所有版本與更新紀錄也將一併永久移除。'}
+                </p>
+
+                {deleteTarget.isScheduledPending && (
+                  <p className="text-amber-700 bg-amber-50 border border-amber-200 rounded p-2 text-xs">
+                    ⏰ 此版本仍在定時發布排程中，刪除後將自動向已同步裝置發送取消排程安裝通知。
+                  </p>
+                )}
+
+                <label className="flex items-center gap-2 pt-1 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 text-red-600 focus:ring-red-500 border-gray-300 rounded"
+                    checked={deleteApkFiles}
+                    onChange={(e) => setDeleteApkFiles(e.target.checked)}
+                  />
+                  <span>同時刪除伺服器上的 APK 檔案（建議勾選）</span>
+                </label>
+
+                {deleteTarget.type === 'branch' && (
+                  <div className="pt-2">
+                    <label className="block text-xs font-semibold text-gray-700 mb-1">
+                      請輸入頻道名稱 <span className="font-mono text-red-600">{deleteTarget.branchName}</span> 以確認永久刪除：
+                    </label>
+                    <input
+                      type="text"
+                      className="form-input"
+                      placeholder={deleteTarget.branchName}
+                      value={deleteConfirmText}
+                      onChange={(e) => setDeleteConfirmText(e.target.value)}
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="flex justify-end gap-2 mt-6 pt-4 border-t">
+                <button
+                  type="button"
+                  disabled={isDeleting}
+                  onClick={() => setDeleteTarget(null)}
+                  className="modal-secondary-button"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    isDeleting ||
+                    (deleteTarget.type === 'branch' && deleteConfirmText.trim() !== deleteTarget.branchName)
+                  }
+                  onClick={handleConfirmHardDelete}
+                  className="bg-red-600 text-white hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed px-4 py-2 rounded font-medium text-sm transition"
+                >
+                  {isDeleting ? '刪除中...' : '確認永久刪除'}
+                </button>
+              </div>
             </div>
           </div>
         )}

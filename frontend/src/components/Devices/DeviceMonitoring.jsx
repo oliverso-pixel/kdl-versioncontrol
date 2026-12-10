@@ -126,9 +126,12 @@ const DeviceMonitoringV2 = () => {
       const fetchInstallAppBranches = async () => {
         try {
           const res = await api.getStoreAppDetails(selectedInstallApp);
-          setAvailableBranches(res.data.branches || []);
-          if (res.data.branches && res.data.branches.length > 0) {
-             setSelectedBranchName(res.data.branches[0].branch_name);
+          const deployableBranches = (res.data.branches || []).filter(
+            (b) => b.latest_version || (b.version_history && b.version_history.length > 0)
+          );
+          setAvailableBranches(deployableBranches);
+          if (deployableBranches.length > 0) {
+             setSelectedBranchName(deployableBranches[0].branch_name);
           } else {
              setSelectedBranchName('');
           }

@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Query
 from sqlalchemy import func
 from sqlalchemy.orm import Session
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, or_, text
 from typing import List, Optional
 import os
 import shutil
@@ -227,10 +227,54 @@ async def update_branch(
     
     return branch
 
+async def _cancel_scheduled_installs(
+    db: Session,
+    app_obj: Application,
+    version_codes: List[int],
+) -> None:
+    """Mark pending scheduled install commands as delivered and push cancel instructions."""
+    if not app_obj or not version_codes:
+        return
+    try:
+        from .v2.mdm import queue_or_send_command
+
+        db.execute(text("""
+            UPDATE device_pending_commands
+            SET delivered_at = NOW()
+            WHERE action = 'AC_app_install'
+              AND target_app = :app_id
+              AND delivered_at IS NULL
+        """), {"app_id": app_obj.app_id})
+        db.commit()
+
+        device_rows = db.execute(text("""
+            SELECT DISTINCT d.id AS device_id
+            FROM device_installed_apps dia
+            JOIN devices d ON d.id = dia.device_id
+            WHERE dia.application_id = :app_pk AND d.is_active = 1
+        """), {"app_pk": app_obj.id}).fetchall()
+        now_ms = int(get_hkt_now().timestamp() * 1000)
+        for row in device_rows:
+            device = db.query(Device).filter(Device.id == row.device_id).first()
+            if not device:
+                continue
+            for vc in version_codes:
+                cancel_payload = {
+                    "task_id": f"cancel_{now_ms}_{device.id}_{vc}",
+                    "action": "AC_cancel_scheduled_install",
+                    "target_app": app_obj.app_id,
+                    "version_code": vc,
+                }
+                await queue_or_send_command(db, device, cancel_payload)
+    except Exception as e:
+        logger.error(f"取消定時發布通知失敗: {e}")
+
+
 @router.delete("/branches/{branch_id}")
 async def delete_branch(
     branch_id: int,
     permanent: bool = Query(False, description="Permanently delete branch"),
+    delete_files: bool = Query(True, description="Also delete APK files of versions in this branch"),
     db: Session = Depends(get_db),
     token_payload: dict = Depends(verify_token)
 ):
@@ -244,15 +288,58 @@ async def delete_branch(
         )
     
     if permanent:
-        # 刪除相關的版本
-        db.query(Version).filter(Version.branch_id == branch_id).delete()
-        # 刪除相關的更新日誌
+        app_obj = db.query(Application).filter(Application.id == branch.application_id).first()
+        branch_name = branch.branch_name
+        branch_versions = db.query(Version).filter(Version.branch_id == branch_id).all()
+        apk_paths = [v.apk_file_path for v in branch_versions if v.apk_file_path]
+        now_hkt = hkt_naive_now()
+        pending_scheduled_vcs = [
+            v.version_code
+            for v in branch_versions
+            if v.scheduled_at is not None and v.scheduled_at > now_hkt
+        ]
+
+        # 解除 device_installed_apps.branch_id 關聯，避免外鍵衝突或殘留失效 ID
+        db.execute(
+            text("UPDATE device_installed_apps SET branch_id = NULL WHERE branch_id = :b_id"),
+            {"b_id": branch_id},
+        )
+        # 刪除相關的更新日誌與版本
         db.query(UpdateLog).filter(UpdateLog.branch_id == branch_id).delete()
+        db.query(Version).filter(Version.branch_id == branch_id).delete()
         # 刪除分支
         db.delete(branch)
         db.commit()
-        logger.info(f"Permanently deleted branch: {branch.branch_name}")
-        return {"message": "Branch permanently deleted"}
+
+        deleted_files_count = 0
+        if delete_files:
+            for path in apk_paths:
+                if os.path.exists(path):
+                    try:
+                        os.remove(path)
+                        deleted_files_count += 1
+                        logger.info(f"Deleted APK file: {path}")
+                    except Exception as e:
+                        logger.error(f"Failed to delete APK file {path}: {e}")
+            if app_obj:
+                branch_dir = os.path.join(settings.APK_STORAGE_PATH, app_obj.app_id, branch_name)
+                try:
+                    os.rmdir(branch_dir)
+                except OSError:
+                    pass
+
+        if pending_scheduled_vcs and app_obj:
+            await _cancel_scheduled_installs(db, app_obj, pending_scheduled_vcs)
+
+        logger.info(
+            f"Permanently deleted branch: {branch_name} "
+            f"(versions={len(branch_versions)}, files={deleted_files_count})"
+        )
+        return {
+            "message": "Branch permanently deleted",
+            "deleted_versions": len(branch_versions),
+            "deleted_files": deleted_files_count,
+        }
     else:
         branch.is_active = False
         db.commit()
@@ -478,61 +565,34 @@ async def delete_version(
     app_obj = db.query(Application).filter(Application.id == version.application_id).first()
     target_vc = version.version_code
     target_ver_name = version.version_name
+    apk_file_path = version.apk_file_path
+    deleted_file = False
 
     if permanent:
-        # 如果要刪除檔案
-        if delete_file and version.apk_file_path and os.path.exists(version.apk_file_path):
-            try:
-                os.remove(version.apk_file_path)
-                logger.info(f"Deleted APK file: {version.apk_file_path}")
-            except Exception as e:
-                logger.error(f"Failed to delete APK file: {e}")
-        
-        # 刪除版本記錄
+        # 先刪除資料庫版本記錄並提交，再刪除實體檔案
         db.delete(version)
         db.commit()
         logger.info(f"Permanently deleted version: {target_ver_name}")
+
+        if delete_file and apk_file_path and os.path.exists(apk_file_path):
+            try:
+                os.remove(apk_file_path)
+                deleted_file = True
+                logger.info(f"Deleted APK file: {apk_file_path}")
+            except Exception as e:
+                logger.error(f"Failed to delete APK file: {e}")
     else:
         version.is_active = False
         db.commit()
         logger.info(f"Soft deleted version: {target_ver_name}")
 
     if is_pending_scheduled and app_obj:
-        try:
-            from sqlalchemy import text as _sql_text
-            from .v2.mdm import queue_or_send_command
+        await _cancel_scheduled_installs(db, app_obj, [target_vc])
 
-            db.execute(_sql_text("""
-                UPDATE device_pending_commands
-                SET delivered_at = NOW()
-                WHERE action = 'AC_app_install'
-                  AND target_app = :app_id
-                  AND delivered_at IS NULL
-            """), {"app_id": app_obj.app_id})
-            db.commit()
-
-            device_rows = db.execute(_sql_text("""
-                SELECT DISTINCT d.id AS device_id
-                FROM device_installed_apps dia
-                JOIN devices d ON d.id = dia.device_id
-                WHERE dia.application_id = :app_pk AND d.is_active = 1
-            """), {"app_pk": app_obj.id}).fetchall()
-            now_ms = int(get_hkt_now().timestamp() * 1000)
-            for row in device_rows:
-                device = db.query(Device).filter(Device.id == row.device_id).first()
-                if not device:
-                    continue
-                cancel_payload = {
-                    "task_id": f"cancel_{now_ms}_{device.id}",
-                    "action": "AC_cancel_scheduled_install",
-                    "target_app": app_obj.app_id,
-                    "version_code": target_vc,
-                }
-                await queue_or_send_command(db, device, cancel_payload)
-        except Exception as e:
-            logger.error(f"取消定時發布通知失敗: {e}")
-
-    return {"message": "Version permanently deleted" if permanent else "Version deactivated"}
+    return {
+        "message": "Version permanently deleted" if permanent else "Version deactivated",
+        "deleted_file": deleted_file,
+    }
 
 @router.get("/devices/{device_id}")
 async def get_device_details(

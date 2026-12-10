@@ -1576,12 +1576,10 @@ async def get_admin_store_app_details(
             Version.is_active == True
         ).order_by(Version.version_code.desc()).all()
         
-        if not versions:
-            continue
-            
-        latest_version = versions[0]
+        latest_version = versions[0] if versions else None
         
         branch_info = {
+            "id": b.id,
             "branch_name": b.branch_name,
             "description": b.description,
             "latest_version": {
@@ -1596,13 +1594,15 @@ async def get_admin_store_app_details(
                 "is_scheduled_pending": bool(latest_version.scheduled_at and latest_version.scheduled_at > now_hkt),
                 "apk_hash": latest_version.apk_file_hash,
                 "created_at": latest_version.created_at.isoformat()
-            },
+            } if latest_version else None,
             "version_history": [
                 {
                     "id": v.id,
                     "version_code": v.version_code,
                     "version_name": v.version_name,
+                    "download_url": v.apk_download_url,
                     "release_notes": v.release_notes,
+                    "force_update": v.force_update,
                     "scheduled_at": hkt_naive_to_iso(v.scheduled_at),
                     "is_scheduled_pending": bool(v.scheduled_at and v.scheduled_at > now_hkt),
                     "created_at": v.created_at.isoformat()

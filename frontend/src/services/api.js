@@ -117,8 +117,8 @@ class ApiService {
     });
   }
 
-  async deleteBranch(branchId, permanent = false) {
-    return this.request(`/api/admin/branches/${branchId}?permanent=${permanent}`, {
+  async deleteBranch(branchId, permanent = false, deleteFiles = false) {
+    return this.request(`/api/admin/branches/${branchId}?permanent=${permanent}&delete_files=${deleteFiles}`, {
       method: 'DELETE',
     });
   }
