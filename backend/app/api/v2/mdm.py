@@ -1824,6 +1824,8 @@ async def get_all_devices_v2(db: Session = Depends(get_db), token: dict = Depend
             "id": d.id,
             "android_id": d.android_id,
             "hardware_id": d.hardware_id,
+            "imei": d.imei,
+            "serial_number": d.serial_number,
             "device_model": d.device_model,
             "device_api_key": d.device_api_key,
             "is_online": bool(d.is_online),

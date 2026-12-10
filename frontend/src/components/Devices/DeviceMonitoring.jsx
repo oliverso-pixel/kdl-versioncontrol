@@ -82,7 +82,14 @@ const DeviceMonitoringV2 = () => {
   
   // 修改設備 Modal 狀態
   const [showEditModal, setShowEditModal] = useState(false);
-  const [editFormData, setEditFormData] = useState({ id: null, device_model: '', notes: '', department_code: '' });
+  const [editFormData, setEditFormData] = useState({
+    id: null,
+    device_model: '',
+    notes: '',
+    department_code: '',
+    imei: '',
+    serial_number: '',
+  });
 
   const [showScreenControl, setShowScreenControl] = useState(false);
 
@@ -633,6 +640,8 @@ const DeviceMonitoringV2 = () => {
         device_model: editFormData.device_model,
         notes: editFormData.notes,
         department_code: editFormData.department_code || null,
+        imei: (editFormData.imei || '').trim() || null,
+        serial_number: (editFormData.serial_number || '').trim() || null,
       });
       setShowEditModal(false);
       fetchDevices();
@@ -647,6 +656,8 @@ const DeviceMonitoringV2 = () => {
                       device.android_id.toLowerCase().includes(q) ||
                       (device.notes && device.notes.toLowerCase().includes(q)) ||
                       (device.device_model && device.device_model.toLowerCase().includes(q)) ||
+                      (device.imei && device.imei.toLowerCase().includes(q)) ||
+                      (device.serial_number && device.serial_number.toLowerCase().includes(q)) ||
                       (device.current_wifi && device.current_wifi.toLowerCase().includes(q)) ||
                       (device.department_code && device.department_code.toLowerCase().includes(q)) ||
                       (device.department_name_zh && device.department_name_zh.toLowerCase().includes(q));
@@ -749,7 +760,7 @@ const DeviceMonitoringV2 = () => {
           <input
             type="text"
             className="block w-full pl-9 pr-3 py-2 border border-slate-300 rounded-xl bg-slate-50 focus:ring-2 focus:ring-indigo-100 focus:border-indigo-500 focus:outline-none text-sm"
-            placeholder="搜尋備註名稱、Android ID、型號、Wi-Fi、部門..."
+            placeholder="搜尋備註名稱、Android ID、IMEI、序號、型號、Wi-Fi、部門..."
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
           />
@@ -819,9 +830,15 @@ const DeviceMonitoringV2 = () => {
                     {device.department_name_zh || device.department_code || '未分配部門'}
                   </span>
                 </div>
-                <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-slate-500">
+                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-slate-500">
                   <span className="truncate">{device.device_model || '未知設備'}</span>
                   <span className="truncate font-mono">ID: {device.android_id}</span>
+                  {device.imei && (
+                    <span className="truncate font-mono text-slate-600">IMEI: {device.imei}</span>
+                  )}
+                  {device.serial_number && (
+                    <span className="truncate font-mono text-slate-600">S/N: {device.serial_number}</span>
+                  )}
                 </div>
               </div>
             </div>
@@ -873,6 +890,8 @@ const DeviceMonitoringV2 = () => {
                     device_model: device.device_model || '',
                     notes: device.notes || '',
                     department_code: device.department_code || '',
+                    imei: device.imei || '',
+                    serial_number: device.serial_number || '',
                   });
                   setShowEditModal(true);
                 }}
@@ -940,6 +959,28 @@ const DeviceMonitoringV2 = () => {
                   ))}
                 </select>
               </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">IMEI</label>
+                  <input
+                    type="text"
+                    className="form-input font-mono"
+                    value={editFormData.imei}
+                    onChange={e => setEditFormData({ ...editFormData, imei: e.target.value })}
+                    placeholder="手動輸入裝置 IMEI"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">序號 (Serial Number)</label>
+                  <input
+                    type="text"
+                    className="form-input font-mono"
+                    value={editFormData.serial_number}
+                    onChange={e => setEditFormData({ ...editFormData, serial_number: e.target.value })}
+                    placeholder="手動輸入裝置 S/N"
+                  />
+                </div>
+              </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700">管理員備註</label>
                 <textarea className="form-input" rows="3" value={editFormData.notes} onChange={e => setEditFormData({ ...editFormData, notes: e.target.value })} placeholder="例如: 派發給哪位員工使用..."></textarea>
@@ -1004,6 +1045,8 @@ const DeviceMonitoringV2 = () => {
                 </div>
                 <p className="text-slate-300 text-xs mt-1 font-mono truncate">
                   {selectedDevice.device_model || '未知型號'} · ID: {selectedDevice.android_id}
+                  {(liveDevice?.imei ?? selectedDevice.imei) ? ` · IMEI: ${liveDevice?.imei ?? selectedDevice.imei}` : ''}
+                  {(liveDevice?.serial_number ?? selectedDevice.serial_number) ? ` · S/N: ${liveDevice?.serial_number ?? selectedDevice.serial_number}` : ''}
                 </p>
               </div>
               <button

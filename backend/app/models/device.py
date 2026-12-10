@@ -9,6 +9,8 @@ class Device(Base):
     
     id = Column(Integer, primary_key=True, index=True)
     android_id = Column(String(100), unique=True, index=True, nullable=False)
+    imei = Column(String(100), nullable=True)
+    serial_number = Column(String(100), nullable=True)
 
     hardware_id = Column(String(100), unique=True, nullable=True)
 

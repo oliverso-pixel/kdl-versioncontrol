@@ -63,15 +63,13 @@ ALTER TABLE `system_settings`
 -- 第三部分：可選進階結構清理（執行前請先備份並確認無既有依賴）
 -- ----------------------------------------------------------------------------
 
--- [可選 1] 檢查並清理 devices 未使用遺留欄位 (imei, serial_number, app_version)
+-- [可選 1] 檢查並清理 devices 未使用遺留欄位 (app_version；imei 與 serial_number 保留供後台手動輸入與資產追蹤)
 -- 建議先確認非空筆數為 0：
 -- SELECT COUNT(*) AS non_empty_legacy
 -- FROM `devices`
--- WHERE `imei` IS NOT NULL OR `serial_number` IS NOT NULL OR `app_version` IS NOT NULL;
+-- WHERE `app_version` IS NOT NULL;
 --
 -- ALTER TABLE `devices`
---   DROP COLUMN `imei`,
---   DROP COLUMN `serial_number`,
 --   DROP COLUMN `app_version`;
 
 -- [可選 2] 修正 devices.android_id 為 UNIQUE（與 SQLAlchemy model 對齊；需先確認無重複 android_id）

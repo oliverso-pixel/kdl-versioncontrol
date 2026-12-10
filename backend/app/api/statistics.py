@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
-from sqlalchemy import func, and_, cast, String
+from sqlalchemy import func, and_, cast, String, collate
 from datetime import datetime, timedelta
 from typing import Optional
 from ..database import get_db
@@ -68,7 +68,7 @@ async def get_statistics(
     ).join(
         UpdateLog, and_(
             UpdateLog.application_id == Version.application_id,
-            UpdateLog.to_version == cast(Version.version_code, String(50))
+            collate(UpdateLog.to_version, "utf8mb4_unicode_ci") == collate(cast(Version.version_code, String(50)), "utf8mb4_unicode_ci")
         )
     ).filter(
         and_(
@@ -135,7 +135,7 @@ async def get_app_statistics(
     ).join(
         UpdateLog, and_(
             UpdateLog.application_id == app.id,
-            UpdateLog.to_version == cast(Version.version_code, String(50))
+            collate(UpdateLog.to_version, "utf8mb4_unicode_ci") == collate(cast(Version.version_code, String(50)), "utf8mb4_unicode_ci")
         )
     ).filter(
         and_(

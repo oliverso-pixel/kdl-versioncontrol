@@ -1053,6 +1053,14 @@ async def update_device(
                 )
         update_data['department_code'] = normalized_dept
 
+    # Normalize manually entered imei / serial_number (empty string -> None)
+    for opt_field in ('imei', 'serial_number'):
+        if opt_field in update_data:
+            raw_val = update_data[opt_field]
+            update_data[opt_field] = (
+                raw_val.strip() if isinstance(raw_val, str) and raw_val.strip() else None
+            )
+
     # Handle additional_info
     if 'additional_info' in update_data and update_data['additional_info'] is not None:
         update_data['additional_info'] = json.dumps(update_data['additional_info'])
