@@ -17,6 +17,7 @@ class Version(Base):
     apk_file_hash = Column(String(64))  # SHA256 hash
     file_size = Column(Integer)
     force_update = Column(Boolean, default=False)
+    scheduled_at = Column(DateTime, nullable=True)
     min_supported_version = Column(Integer, default=0)
     release_notes = Column(Text)
     is_active = Column(Boolean, default=True)

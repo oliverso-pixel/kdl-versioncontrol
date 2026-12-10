@@ -2,14 +2,14 @@ from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisco
 from fastapi.responses import JSONResponse
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
-from sqlalchemy import and_, text
+from sqlalchemy import and_, or_, text
 from pydantic import BaseModel
 from typing import Dict, Any, List, Optional
 from datetime import datetime, time, date, timedelta
 from ...database import get_db, get_mssql_db
 from ...config import settings
 from ...core.security import verify_token, verify_api_key
-from ...core.utils import get_hkt_now
+from ...core.utils import get_hkt_now, hkt_naive_now, hkt_naive_to_epoch_ms, hkt_naive_to_iso
 from ...core.redis_manager import redis_manager
 from ...core.geocoder import reverse_geocode_zh
 from ...core.device_commands import CommandRejected, SUPERUSER_ONLY_ACTIONS, prepare_admin_command
@@ -856,15 +856,27 @@ async def device_websocket(
                     if not latest.force_update:
                         continue
 
+                    scheduled_at_ms = hkt_naive_to_epoch_ms(latest.scheduled_at)
+                    expires_in_seconds = 7 * 24 * 3600
+                    if scheduled_at_ms is not None:
+                        delta_sec = int((scheduled_at_ms / 1000) - get_hkt_now().timestamp())
+                        expires_in_seconds = max(expires_in_seconds, delta_sec + 7 * 24 * 3600)
+
                     payload = {
                         "task_id": f"sync_{int(get_hkt_now().timestamp()*1000)}_{device.id}_{app_model.id}",
                         "action": "AC_app_install",
                         "target_app": app_model.app_id,
                         "branch_name": branch_model.branch_name,
                         "version_code": latest.version_code,
+                        "download_url": latest.apk_download_url,
+                        "apk_hash": latest.apk_file_hash or "",
                         "force_update": True,
                     }
-                    await queue_or_send_command(db, device, payload)
+                    if scheduled_at_ms is not None:
+                        payload["scheduled_at_ms"] = scheduled_at_ms
+                    await queue_or_send_command(
+                        db, device, payload, expires_in_seconds=expires_in_seconds
+                    )
                     logger.info(f"🚀 [sync_apps 補推] {android_id} | {app_model.app_id} "
                                 f"{reported_vc} → {latest.version_code} (branch={branch_model.branch_name})")
 
@@ -1335,18 +1347,29 @@ async def get_store_apps(
     返回所有啟用的 App，並附上各分支的最新版本號供首頁預覽
     """
     
-    # 1. 查詢所有啟用中的 App
+    # 1. 查詢所有啟用中的 App（未達定時發布時間的版本不對裝置商城公開）
     apps = db.query(Application).filter(Application.is_active == True).all()
-    
+    now_hkt = hkt_naive_now()
+
     result = []
     for app in apps:
-        # 2. 透過已建立的 latest_versions View 取得該 App 每個分支的最新版本
         query = text("""
-            SELECT branch_name, version_name, version_code 
-            FROM latest_versions 
-            WHERE app_id = :app_id
+            SELECT b.branch_name, v.version_name, v.version_code
+            FROM branches b
+            JOIN versions v ON v.branch_id = b.id
+            WHERE b.application_id = :app_pk
+              AND b.is_active = 1
+              AND v.is_active = 1
+              AND (v.scheduled_at IS NULL OR v.scheduled_at <= :now_hkt)
+              AND v.version_code = (
+                  SELECT MAX(v2.version_code)
+                  FROM versions v2
+                  WHERE v2.branch_id = b.id
+                    AND v2.is_active = 1
+                    AND (v2.scheduled_at IS NULL OR v2.scheduled_at <= :now_hkt)
+              )
         """)
-        latest_v = db.execute(query, {"app_id": app.app_id}).fetchall()
+        latest_v = db.execute(query, {"app_pk": app.id, "now_hkt": now_hkt}).fetchall()
         
         result.append({
             "app_id": app.app_id,
@@ -1395,12 +1418,13 @@ async def get_store_app_details(
         "branches": []
     }
     
-    # 3. 整理每個分支的版本資料
+    # 3. 整理每個分支的版本資料（隱藏尚未到達定時發布時間的版本）
+    now_hkt = hkt_naive_now()
     for b in branches:
-        # 取出該分支下所有啟用的版本，依 version_code 降冪排序 (最新在最前)
         versions = db.query(Version).filter(
             Version.branch_id == b.id, 
-            Version.is_active == True
+            Version.is_active == True,
+            or_(Version.scheduled_at == None, Version.scheduled_at <= now_hkt),
         ).order_by(Version.version_code.desc()).all()
         
         if not versions:
@@ -1504,6 +1528,7 @@ async def get_admin_store_app_details(
         "branches": []
     }
     
+    now_hkt = hkt_naive_now()
     for b in branches:
         versions = db.query(Version).filter(
             Version.branch_id == b.id, 
@@ -1519,20 +1544,26 @@ async def get_admin_store_app_details(
             "branch_name": b.branch_name,
             "description": b.description,
             "latest_version": {
+                "id": latest_version.id,
                 "version_code": latest_version.version_code,
                 "version_name": latest_version.version_name,
                 "download_url": latest_version.apk_download_url,
                 "release_notes": latest_version.release_notes,
                 "file_size": latest_version.file_size,
                 "force_update": latest_version.force_update,
+                "scheduled_at": hkt_naive_to_iso(latest_version.scheduled_at),
+                "is_scheduled_pending": bool(latest_version.scheduled_at and latest_version.scheduled_at > now_hkt),
                 "apk_hash": latest_version.apk_file_hash,
                 "created_at": latest_version.created_at.isoformat()
             },
             "version_history": [
                 {
+                    "id": v.id,
                     "version_code": v.version_code,
                     "version_name": v.version_name,
                     "release_notes": v.release_notes,
+                    "scheduled_at": hkt_naive_to_iso(v.scheduled_at),
+                    "is_scheduled_pending": bool(v.scheduled_at and v.scheduled_at > now_hkt),
                     "created_at": v.created_at.isoformat()
                 } for v in versions
             ]

@@ -8,6 +8,7 @@ import os
 import logging
 from datetime import datetime
 from .config import settings
+from sqlalchemy import text
 from .database import engine, Base
 from .api import admin, statistics, database_mgmt, settings as settings_api
 from .api.v2 import websocket as v2_websocket
@@ -26,6 +27,17 @@ logger = logging.getLogger(__name__)
 
 # Create database tables
 Base.metadata.create_all(bind=engine)
+
+# Idempotently ensure versions.scheduled_at column exists on existing MySQL schemas
+try:
+    with engine.connect() as conn:
+        col_row = conn.execute(text("SHOW COLUMNS FROM versions LIKE 'scheduled_at'")).first()
+        if not col_row:
+            conn.execute(text("ALTER TABLE versions ADD COLUMN scheduled_at DATETIME NULL"))
+            conn.commit()
+            logger.info("✅ Added column versions.scheduled_at")
+except Exception as e:
+    logger.warning(f"⚠️ Could not auto-ensure versions.scheduled_at column: {e}")
 
 # Ensure directories exist
 ensure_directory_exists(settings.APK_STORAGE_PATH)

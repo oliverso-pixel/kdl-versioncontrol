@@ -13,7 +13,10 @@ from ..schemas.branch import Branch as BranchSchema, BranchCreate, BranchUpdate
 from ..schemas.version import Version as VersionSchema, VersionCreate
 from ..schemas.device import Device as DeviceSchema, DeviceCreate, DeviceUpdate, DeviceWithLogs
 from ..core.security import verify_token, calculate_file_hash
-from ..core.utils import ensure_directory_exists, get_hkt_now
+from ..core.utils import (
+    ensure_directory_exists, get_hkt_now, hkt_naive_now,
+    parse_scheduled_at_hkt, hkt_naive_to_epoch_ms, hkt_naive_to_iso,
+)
 from ..core.pagination import paginate, PaginationParams
 from ..config import settings
 import logging
@@ -264,6 +267,7 @@ async def upload_apk(
     version_code: int,
     version_name: str,
     force_update: bool = False,
+    scheduled_at: Optional[str] = None,
     min_supported_version: int = 0,
     release_notes: Optional[str] = None,
     file: UploadFile = File(...),
@@ -331,6 +335,14 @@ async def upload_apk(
     # Calculate file hash
     file_hash = calculate_file_hash(file_path)
     
+    try:
+        scheduled_dt = parse_scheduled_at_hkt(scheduled_at) if force_update else None
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid scheduled_at format (expected ISO-8601)"
+        )
+
     # Create download URL
     download_url = f"/api/download/{app.app_id}/{branch.branch_name}/{file_name}"
     
@@ -345,6 +357,7 @@ async def upload_apk(
         apk_file_hash=file_hash,
         file_size=os.path.getsize(file_path),
         force_update=force_update,
+        scheduled_at=scheduled_dt,
         min_supported_version=min_supported_version,
         release_notes=release_notes
     )
@@ -365,17 +378,24 @@ async def upload_apk(
             from .v2.mdm import queue_or_send_command
             from ..core.utils import get_hkt_now as _now
 
-            # 找出此 App 現役安裝、且版本 < 新版的裝置
+            # 找出此 App 現役安裝、同分支（或未指定分支）、且版本 < 新版的裝置
             target_rows = db.execute(_sql_text("""
                 SELECT d.id AS device_id, d.android_id, d.is_online, dia.current_version_code
                 FROM device_installed_apps dia
                 JOIN devices d ON d.id = dia.device_id
                 WHERE dia.application_id = :app_pk
+                  AND (dia.branch_id = :branch_id OR dia.branch_id IS NULL)
                   AND (dia.current_version_code IS NULL OR dia.current_version_code < :new_vc)
                   AND d.is_active = 1
-            """), {"app_pk": application_id, "new_vc": version_code}).fetchall()
+            """), {"app_pk": application_id, "branch_id": branch_id, "new_vc": version_code}).fetchall()
 
-            logger.info(f"🚀 [Force Update] {app.app_id} v{version_code} → {len(target_rows)} 台候選裝置")
+            scheduled_at_ms = hkt_naive_to_epoch_ms(version.scheduled_at)
+            expires_in_seconds = 7 * 24 * 3600
+            if scheduled_at_ms is not None:
+                delta_sec = int((scheduled_at_ms / 1000) - _now().timestamp())
+                expires_in_seconds = max(expires_in_seconds, delta_sec + 7 * 24 * 3600)
+
+            logger.info(f"🚀 [Force Update] {app.app_id} v{version_code} (scheduled_at={version.scheduled_at}) → {len(target_rows)} 台候選裝置")
 
             for row in target_rows:
                 device = db.query(Device).filter(Device.id == row.device_id).first()
@@ -387,9 +407,15 @@ async def upload_apk(
                     "target_app": app.app_id,
                     "branch_name": branch.branch_name,
                     "version_code": version_code,
+                    "download_url": download_url,
+                    "apk_hash": file_hash,
                     "force_update": True,
                 }
-                ok = await queue_or_send_command(db, device, payload)
+                if scheduled_at_ms is not None:
+                    payload["scheduled_at_ms"] = scheduled_at_ms
+                ok = await queue_or_send_command(
+                    db, device, payload, expires_in_seconds=expires_in_seconds
+                )
                 if ok:
                     force_pushed += 1
                 else:
@@ -403,6 +429,7 @@ async def upload_apk(
         "message": "APK uploaded successfully",
         "version": version,
         "file_hash": file_hash,
+        "scheduled_at": hkt_naive_to_iso(version.scheduled_at),
         "force_update_pushed": force_pushed,
         "force_update_queued": force_queued,
     }
@@ -445,6 +472,13 @@ async def delete_version(
             detail="Version not found"
         )
     
+    is_pending_scheduled = (
+        version.scheduled_at is not None and version.scheduled_at > hkt_naive_now()
+    )
+    app_obj = db.query(Application).filter(Application.id == version.application_id).first()
+    target_vc = version.version_code
+    target_ver_name = version.version_name
+
     if permanent:
         # 如果要刪除檔案
         if delete_file and version.apk_file_path and os.path.exists(version.apk_file_path):
@@ -457,13 +491,48 @@ async def delete_version(
         # 刪除版本記錄
         db.delete(version)
         db.commit()
-        logger.info(f"Permanently deleted version: {version.version_name}")
-        return {"message": "Version permanently deleted"}
+        logger.info(f"Permanently deleted version: {target_ver_name}")
     else:
         version.is_active = False
         db.commit()
-        logger.info(f"Soft deleted version: {version.version_name}")
-        return {"message": "Version deactivated"}
+        logger.info(f"Soft deleted version: {target_ver_name}")
+
+    if is_pending_scheduled and app_obj:
+        try:
+            from sqlalchemy import text as _sql_text
+            from .v2.mdm import queue_or_send_command
+
+            db.execute(_sql_text("""
+                UPDATE device_pending_commands
+                SET delivered_at = NOW()
+                WHERE action = 'AC_app_install'
+                  AND target_app = :app_id
+                  AND delivered_at IS NULL
+            """), {"app_id": app_obj.app_id})
+            db.commit()
+
+            device_rows = db.execute(_sql_text("""
+                SELECT DISTINCT d.id AS device_id
+                FROM device_installed_apps dia
+                JOIN devices d ON d.id = dia.device_id
+                WHERE dia.application_id = :app_pk AND d.is_active = 1
+            """), {"app_pk": app_obj.id}).fetchall()
+            now_ms = int(get_hkt_now().timestamp() * 1000)
+            for row in device_rows:
+                device = db.query(Device).filter(Device.id == row.device_id).first()
+                if not device:
+                    continue
+                cancel_payload = {
+                    "task_id": f"cancel_{now_ms}_{device.id}",
+                    "action": "AC_cancel_scheduled_install",
+                    "target_app": app_obj.app_id,
+                    "version_code": target_vc,
+                }
+                await queue_or_send_command(db, device, cancel_payload)
+        except Exception as e:
+            logger.error(f"取消定時發布通知失敗: {e}")
+
+    return {"message": "Version permanently deleted" if permanent else "Version deactivated"}
 
 @router.get("/devices/{device_id}")
 async def get_device_details(

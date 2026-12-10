@@ -159,6 +159,11 @@ class ApiService {
       const releaseNotes = formData.get('release_notes') || '';
       queryParams.append('release_notes', releaseNotes);
 
+      const scheduledAt = formData.get('scheduled_at');
+      if (scheduledAt) {
+        queryParams.append('scheduled_at', scheduledAt);
+      }
+
       // 只有檔案在 FormData 中
       const uploadFormData = new FormData();
       uploadFormData.append('file', formData.get('file'));

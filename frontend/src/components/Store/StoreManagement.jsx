@@ -31,6 +31,8 @@ const StoreManagement = () => {
     version_name: '',
     min_supported_version: '1',
     force_update: false,
+    release_mode: 'immediate',
+    scheduled_at: '',
     release_notes: '',
     file: null
   });
@@ -180,6 +182,21 @@ const fetchApps = async () => {
       formData.append('version_name', versionFormData.version_name);
       formData.append('min_supported_version', versionFormData.min_supported_version);
       
+      if (versionFormData.force_update && versionFormData.release_mode === 'scheduled') {
+        if (!versionFormData.scheduled_at) {
+          alert('請選擇定時發布的日期與時間');
+          setIsSubmitting(false);
+          return;
+        }
+        const scheduledMs = new Date(versionFormData.scheduled_at).getTime();
+        if (Number.isNaN(scheduledMs) || scheduledMs <= Date.now()) {
+          alert('定時發布時間必須晚於目前時間');
+          setIsSubmitting(false);
+          return;
+        }
+        formData.append('scheduled_at', new Date(versionFormData.scheduled_at).toISOString());
+      }
+
       formData.append('force_update', versionFormData.force_update === true ? 'true' : 'false');
       
       if (versionFormData.release_notes && versionFormData.release_notes.trim() !== '') {
@@ -189,11 +206,15 @@ const fetchApps = async () => {
       formData.append('file', versionFormData.file);
 
       await api.uploadAPK(formData);
-      alert('APK 已成功上傳並發布');
+      alert(
+        versionFormData.force_update && versionFormData.release_mode === 'scheduled'
+          ? 'APK 已上傳並已向裝置排程定時更新（到達預定時間前不會在商城顯示）'
+          : 'APK 已成功上傳並發布'
+      );
       setShowVersionModal(false);
       
       setVersionFormData({
-        branch_id: '', version_code: '', version_name: '', min_supported_version: '1', force_update: false, release_notes: '', file: null
+        branch_id: '', version_code: '', version_name: '', min_supported_version: '1', force_update: false, release_mode: 'immediate', scheduled_at: '', release_notes: '', file: null
       });
       openAppDetails(rawApp.app_id);
     } catch (err) {
@@ -287,8 +308,36 @@ const fetchApps = async () => {
                     </span>
                     <p className="text-sm text-gray-600">Version Code: {b.latest_version.version_code} | 更新日期: {new Date(b.latest_version.created_at).toLocaleDateString()}</p>
                     {b.latest_version.force_update && <span className="text-xs text-red-600 font-bold mt-1 block">⚠️ 此為強制更新版本</span>}
+                    {b.latest_version.scheduled_at && (
+                      <span className={`text-xs font-semibold mt-1 inline-block px-2 py-0.5 rounded border ${
+                        b.latest_version.is_scheduled_pending
+                          ? 'bg-amber-50 text-amber-800 border-amber-200'
+                          : 'bg-slate-100 text-slate-700 border-slate-200'
+                      }`}>
+                        ⏰ {b.latest_version.is_scheduled_pending ? '定時發布中（尚未對商城公開）：' : '定時發布時間：'}
+                        {new Date(b.latest_version.scheduled_at).toLocaleString('zh-HK', { hour12: false })}
+                      </span>
+                    )}
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex gap-2 flex-wrap justify-end">
+                    {b.latest_version.is_scheduled_pending && b.latest_version.id && (
+                      <button
+                        onClick={async () => {
+                          if (!window.confirm(`確定要取消 ${b.latest_version.version_name} (code ${b.latest_version.version_code}) 的定時發布嗎？
+裝置端已預載的排程將會同步取消。`)) return;
+                          try {
+                            await api.deleteVersion(b.latest_version.id, false, false);
+                            alert('已取消定時發布');
+                            openAppDetails(rawApp.app_id);
+                          } catch (err) {
+                            alert('取消失敗：' + (err.message || '伺服器錯誤'));
+                          }
+                        }}
+                        className="bg-amber-600 text-white hover:bg-amber-700 px-3 py-2 rounded flex items-center shadow-sm transition text-sm"
+                      >
+                        取消定時發布
+                      </button>
+                    )}
                     <button 
                       onClick={() => window.open(`${API_BASE}${b.latest_version.download_url}`, '_blank')} 
                       className="bg-blue-600 text-white hover:bg-blue-700 px-3 py-2 rounded flex items-center shadow-sm transition text-sm"
@@ -340,7 +389,15 @@ const fetchApps = async () => {
                             <tr key={idx} className="hover:bg-gray-50">
                               <td className="px-4 py-2 whitespace-nowrap">{vh.version_name}</td>
                               <td className="px-4 py-2 whitespace-nowrap">{vh.version_code}</td>
-                              <td className="px-4 py-2 whitespace-nowrap">{new Date(vh.created_at).toLocaleString()}</td>
+                              <td className="px-4 py-2 whitespace-nowrap">
+                                {new Date(vh.created_at).toLocaleString()}
+                                {vh.scheduled_at && (
+                                  <div className="text-xs text-amber-700">
+                                    ⏰ {vh.is_scheduled_pending ? '排程中: ' : '定時: '}
+                                    {new Date(vh.scheduled_at).toLocaleString('zh-HK', { hour12: false })}
+                                  </div>
+                                )}
+                              </td>
                               <td className="px-4 py-2 min-w-[200px] whitespace-pre-wrap">{vh.release_notes || '-'}</td>
                             </tr>
                           ))}
@@ -464,9 +521,66 @@ const fetchApps = async () => {
                   <input required type="number" className="form-input" value={versionFormData.min_supported_version} onChange={e => setVersionFormData({...versionFormData, min_supported_version: e.target.value})}/>
                 </div>
                 <div className="flex items-center mt-4">
-                  <input type="checkbox" id="force_update" className="h-4 w-4 text-indigo-600 focus:ring-indigo-500 border-gray-300 rounded" checked={versionFormData.force_update} onChange={e => setVersionFormData({...versionFormData, force_update: e.target.checked})}/>
+                  <input
+                    type="checkbox"
+                    id="force_update"
+                    className="h-4 w-4 text-indigo-600 focus:ring-indigo-500 border-gray-300 rounded"
+                    checked={versionFormData.force_update}
+                    onChange={e => setVersionFormData({
+                      ...versionFormData,
+                      force_update: e.target.checked,
+                      release_mode: e.target.checked ? versionFormData.release_mode : 'immediate',
+                      scheduled_at: e.target.checked ? versionFormData.scheduled_at : '',
+                    })}
+                  />
                   <label htmlFor="force_update" className="ml-2 block text-sm text-red-600 font-bold">強制所有舊版本更新此版本</label>
                 </div>
+
+                {versionFormData.force_update && (
+                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-md space-y-3">
+                    <div className="flex items-center gap-4 text-sm">
+                      <span className="font-medium text-gray-700">發布時間：</span>
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="release_mode"
+                          value="immediate"
+                          checked={versionFormData.release_mode === 'immediate'}
+                          onChange={() => setVersionFormData({ ...versionFormData, release_mode: 'immediate', scheduled_at: '' })}
+                        />
+                        <span>立即發布</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="release_mode"
+                          value="scheduled"
+                          checked={versionFormData.release_mode === 'scheduled'}
+                          onChange={() => setVersionFormData({ ...versionFormData, release_mode: 'scheduled' })}
+                        />
+                        <span>定時發布</span>
+                      </label>
+                    </div>
+
+                    {versionFormData.release_mode === 'scheduled' && (
+                      <div>
+                        <label className="block text-xs font-medium text-gray-700 mb-1">
+                          預定自動安裝時間（到達時間前不會在裝置商城顯示）
+                        </label>
+                        <input
+                          type="datetime-local"
+                          required
+                          className="form-input"
+                          value={versionFormData.scheduled_at}
+                          onChange={e => setVersionFormData({ ...versionFormData, scheduled_at: e.target.value })}
+                        />
+                        <p className="text-xs text-amber-800 mt-1">
+                          上傳後會立即發送指令讓設備預先下載 APK 並驗證雜湊，到達預定時間後即使設備離線也會自動靜默更新。
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
                 <div>
                   <label className="block text-sm font-medium text-gray-700">更新說明 (Release Notes)</label>
                   <textarea className="form-input font-mono text-sm" rows="4" value={versionFormData.release_notes} onChange={e => setVersionFormData({...versionFormData, release_notes: e.target.value})} placeholder="- 修正了...&#10;- 新增了..."></textarea>

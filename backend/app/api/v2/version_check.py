@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Body
 from sqlalchemy.orm import Session
-from sqlalchemy import and_
+from sqlalchemy import and_, or_
 from pydantic import BaseModel
 from typing import Optional
 from datetime import datetime
@@ -12,7 +12,7 @@ from ...models import Application, Branch, Version, Device, UpdateLog
 from ...schemas.version import VersionCheckResponse
 from ...schemas.device import DeviceInfo
 from ...core.security import verify_token
-from ...core.utils import save_device_info, get_hkt_now
+from ...core.utils import save_device_info, get_hkt_now, hkt_naive_now, hkt_naive_to_epoch_ms
 
 logger = logging.getLogger("v2.version_check")
 logger.setLevel(logging.INFO)
@@ -69,7 +69,15 @@ async def check_version_v2(
     if not branch:
         raise HTTPException(status_code=404, detail="Branch not found")
         
-    latest_version = db.query(Version).filter(and_(Version.application_id == app.id, Version.branch_id == branch.id, Version.is_active == True)).order_by(Version.version_code.desc()).first()
+    now_hkt = hkt_naive_now()
+    latest_version = db.query(Version).filter(
+        and_(
+            Version.application_id == app.id,
+            Version.branch_id == branch.id,
+            Version.is_active == True,
+            or_(Version.scheduled_at == None, Version.scheduled_at <= now_hkt),
+        )
+    ).order_by(Version.version_code.desc()).first()
 
     db.commit()
 
@@ -165,6 +173,7 @@ async def report_updated_v2(
 async def get_app_latest_version(
     app_id: str,
     branch: str = Query("stable", description="分支名稱，預設為 stable"),
+    include_scheduled: bool = Query(False, description="是否包含尚未到點的定時發布版本"),
     fastapi_request: Request = None,
     db: Session = Depends(get_db)
 ):
@@ -179,9 +188,15 @@ async def get_app_latest_version(
     if not b:
         raise HTTPException(status_code=404, detail=f"Branch '{branch}' not found for this app")
 
-    latest_version = db.query(Version).filter(
+    ver_query = db.query(Version).filter(
         and_(Version.application_id == app.id, Version.branch_id == b.id, Version.is_active == True)
-    ).order_by(Version.version_code.desc()).first()
+    )
+    if not include_scheduled:
+        now_hkt = hkt_naive_now()
+        ver_query = ver_query.filter(
+            or_(Version.scheduled_at == None, Version.scheduled_at <= now_hkt)
+        )
+    latest_version = ver_query.order_by(Version.version_code.desc()).first()
 
     if not latest_version:
         raise HTTPException(status_code=404, detail="No version available for this app and branch")
@@ -203,5 +218,6 @@ async def get_app_latest_version(
         "download_url": download_url,
         "apk_hash": latest_version.apk_file_hash or "",
         "file_size": str(latest_version.file_size) if latest_version.file_size else "",
-        "release_notes": latest_version.release_notes or ""
+        "release_notes": latest_version.release_notes or "",
+        "scheduled_at_ms": hkt_naive_to_epoch_ms(latest_version.scheduled_at),
     }

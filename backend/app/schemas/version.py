@@ -6,6 +6,7 @@ class VersionBase(BaseModel):
     version_code: int
     version_name: str
     force_update: bool = False
+    scheduled_at: Optional[datetime] = None
     min_supported_version: int = 0
     release_notes: Optional[str] = None
 

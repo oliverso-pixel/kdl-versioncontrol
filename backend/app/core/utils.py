@@ -10,6 +10,34 @@ HKT = timezone(timedelta(hours=8))
 def get_hkt_now():
     return datetime.now(HKT)
 
+def hkt_naive_now() -> datetime:
+    """Return current HKT wall-clock time as naive datetime (matching MySQL DATETIME)."""
+    return datetime.now(HKT).replace(tzinfo=None)
+
+def parse_scheduled_at_hkt(raw: Optional[str]) -> Optional[datetime]:
+    """Parse ISO-8601 datetime string into naive HKT datetime."""
+    if raw is None or not str(raw).strip():
+        return None
+    s = str(raw).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(HKT).replace(tzinfo=None)
+    return dt
+
+def hkt_naive_to_epoch_ms(dt: Optional[datetime]) -> Optional[int]:
+    if dt is None:
+        return None
+    aware = dt.replace(tzinfo=HKT) if dt.tzinfo is None else dt
+    return int(aware.timestamp() * 1000)
+
+def hkt_naive_to_iso(dt: Optional[datetime]) -> Optional[str]:
+    if dt is None:
+        return None
+    aware = dt.replace(tzinfo=HKT) if dt.tzinfo is None else dt
+    return aware.isoformat()
+
 def ensure_directory_exists(path: str):
     """Ensure directory exists, create if not"""
     os.makedirs(path, exist_ok=True)
