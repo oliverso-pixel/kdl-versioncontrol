@@ -18,25 +18,27 @@ const LOCATION_SOURCE_LABELS = {
 
 // MDMApp Domain 預設環境 (與 MDMApp/.../data/PrefsManager.kt 的 PRO_* / DEV_* 對齊)
 const MDM_APP_ID = 'com.kowloondairy.mdmapp';
-const TEST_APP_ID = 'com.example.test';
 const DOMAIN_PRESETS = {
   pro: { api_domain: 'http://10.10.205.205:5072', ws_domain: 'ws://10.10.205.205:5072' },
   dev: { api_domain: 'http://192.9.204.144:5072', ws_domain: 'ws://192.9.204.144:5072' },
 };
 
-// Queries offered per target_app in the get_app_data modal. Keys match the
-// MDMApp handler's query names (service/MdmForegroundService.kt get_app_data).
-const GET_APP_DATA_QUERIES = {
-  [MDM_APP_ID]: [
-    { value: 'status_logs_recent', label: 'status_logs_recent（最近 N 筆狀態）', hasArg: true, argPlaceholder: 'limit (預設 50)' },
-    { value: 'status_logs_unsynced', label: 'status_logs_unsynced（未同步筆數與摘要）', hasArg: false },
-    { value: 'ws_outbox_summary', label: 'ws_outbox_summary（WS 離線佇列數）', hasArg: false },
-  ],
-  [TEST_APP_ID]: [
-    { value: 'config_snapshot', label: 'config_snapshot（目前所有 config entries）', hasArg: false },
-    { value: 'recent_events', label: 'recent_events（最近 N 筆事件日誌）', hasArg: true, argPlaceholder: 'limit (預設 50)' },
-  ],
-};
+const MDM_SELF_QUERIES = [
+  { value: 'status_logs_recent', label: 'status_logs_recent（最近 N 筆狀態）', hasArg: true, argPlaceholder: 'limit (預設 50)' },
+  { value: 'status_logs_unsynced', label: 'status_logs_unsynced（未同步筆數與摘要）', hasArg: false },
+  { value: 'ws_outbox_summary', label: 'ws_outbox_summary（WS 離線佇列數）', hasArg: false },
+];
+
+const CLIENT_DEFAULT_QUERIES = [
+  { value: 'config_snapshot', label: 'config_snapshot（目前所有 config entries）', hasArg: false },
+  { value: 'app_info', label: 'app_info（版本號與套件資訊）', hasArg: false },
+  { value: 'db_schema', label: 'db_schema（資料表結構與筆數）', hasArg: false },
+  { value: 'unsynced_entries', label: 'unsynced_entries（未同步工時紀錄 - PAR）', hasArg: true, argPlaceholder: 'limit (預設 50)' },
+  { value: 'recent_sync_logs', label: 'recent_sync_logs（近期 SAP 同步日誌 - PAR）', hasArg: true, argPlaceholder: 'limit (預設 50)' },
+  { value: 'recent_events', label: 'recent_events（mdm-client 事件日誌）', hasArg: true, argPlaceholder: 'limit (預設 50)' },
+  { value: 'sql_query', label: 'sql_query（唯讀 SQL 查詢 · Superuser）', hasArg: true, isSql: true, superuserOnly: true, argPlaceholder: 'SELECT * FROM time_entries ORDER BY id DESC LIMIT 20' },
+  { value: '__custom__', label: '自訂查詢名稱（Custom query）...', hasArg: true, isCustom: true, argPlaceholder: '選填 query_arg' },
+];
 
 
 const DeviceMonitoringV2 = () => {
@@ -54,6 +56,8 @@ const DeviceMonitoringV2 = () => {
   const [selectedBranchId, setSelectedBranchId] = useState('');
 
   const [selectedBranchName, setSelectedBranchName] = useState('');
+  const [selectedInstallVersionCode, setSelectedInstallVersionCode] = useState('');
+  const [activeDeviceTab, setActiveDeviceTab] = useState('control');
   const [editingConfigAppId, setEditingConfigAppId] = useState(null);
   const [currentConfigText, setCurrentConfigText] = useState('{}');
   // Server-side updated_at we most recently loaded into the textarea (so the
@@ -95,6 +99,10 @@ const DeviceMonitoringV2 = () => {
   const [getDataBusy, setGetDataBusy] = useState(false);
   const [getDataResult, setGetDataResult] = useState(null);
   const [getDataError, setGetDataError] = useState(null);
+  const [customQueryName, setCustomQueryName] = useState('');
+  const [probedQueriesByApp, setProbedQueriesByApp] = useState({});
+  const [probingQueries, setProbingQueries] = useState(false);
+  const [showSqlRawJson, setShowSqlRawJson] = useState(false);
 
   // 指令執行紀錄狀態
   const [commandHistory, setCommandHistory] = useState([]);
@@ -113,6 +121,7 @@ const DeviceMonitoringV2 = () => {
   }, []);
 
   useEffect(() => {
+    setSelectedInstallVersionCode('');
     if (selectedInstallApp) {
       const fetchInstallAppBranches = async () => {
         try {
@@ -247,6 +256,9 @@ const DeviceMonitoringV2 = () => {
   };
 
   const openDeviceDetails = async (device) => {
+    setActiveDeviceTab('control');
+    setSelectedInstallVersionCode('');
+    setEditingConfigAppId(null);
     setSelectedDevice(device);
     setLoadingDetails(true);
     try {
@@ -357,6 +369,13 @@ const DeviceMonitoringV2 = () => {
     setCommandActions([]);
     setCommandFilterAction('');
     setExpandedCommandId(null);
+    setProbedQueriesByApp({});
+    setProbingQueries(false);
+    setCustomQueryName('');
+    setShowSqlRawJson(false);
+    setActiveDeviceTab('control');
+    setSelectedInstallVersionCode('');
+    setEditingConfigAppId(null);
     setSelectedDevice(null);
   };
 
@@ -438,6 +457,8 @@ const DeviceMonitoringV2 = () => {
     setGetDataTarget(MDM_APP_ID);
     setGetDataQuery('status_logs_recent');
     setGetDataArg('');
+    setCustomQueryName('');
+    setShowSqlRawJson(false);
     setGetDataResult(null);
     setGetDataError(null);
     setGetDataBusy(false);
@@ -446,9 +467,74 @@ const DeviceMonitoringV2 = () => {
   const closeGetAppData = () => {
     setShowGetAppData(false);
   };
+
+  const probeAppQueries = async (targetAppId) => {
+    if (!selectedDevice || !targetAppId || targetAppId === MDM_APP_ID) return;
+    setProbingQueries(true);
+    setGetDataError(null);
+    const taskId = `probe_${Date.now()}`;
+    try {
+      await api.sendDeviceCommandV2(selectedDevice.android_id, {
+        action: 'get_app_data',
+        task_id: taskId,
+        target_app: targetAppId,
+        query: 'list_queries',
+      });
+    } catch (err) {
+      setProbingQueries(false);
+      setGetDataError(`探測失敗：${err?.response?.data?.detail || err?.message || '未知'}`);
+      return;
+    }
+    const started = Date.now();
+    const TIMEOUT_MS = 15_000;
+    const pollProbe = async () => {
+      try {
+        const resp = await api.getDeviceCommandResult(selectedDevice.android_id, taskId);
+        const results = resp?.results || [];
+        const replies = results.filter((r) => {
+          const s = r.result_data?.status;
+          return s !== 'sent' && s !== 'offline_failed';
+        });
+        const dataRow = replies.find((r) => r.result_data?.status === undefined);
+        const statusRow = replies.find((r) => {
+          const s = r.result_data?.status;
+          return s === 'completed' || s === 'failed';
+        });
+        if (dataRow || statusRow) {
+          const list = Array.isArray(dataRow?.result_data?.queries) ? dataRow.result_data.queries : null;
+          if (list) {
+            setProbedQueriesByApp((prev) => ({ ...prev, [targetAppId]: list }));
+          } else if (statusRow?.result_data?.status === 'failed') {
+            setGetDataError(`該 App 未支援 list_queries（${statusRow.result_data?.msg || 'unknown_query'}），可使用內建選項或自訂查詢名稱。`);
+          }
+          setProbingQueries(false);
+          return;
+        }
+      } catch (_) {}
+      if (Date.now() - started >= TIMEOUT_MS) {
+        setProbingQueries(false);
+        setGetDataError('探測逾時（15 秒內未回應）。');
+        return;
+      }
+      setTimeout(pollProbe, 1_000);
+    };
+    setTimeout(pollProbe, 1_000);
+  };
+
   const handleGetAppData = async () => {
     if (!selectedDevice) return;
+    const effectiveQuery = getDataQuery === '__custom__' ? customQueryName.trim() : getDataQuery;
+    if (!effectiveQuery) {
+      setGetDataError('請輸入自訂查詢名稱');
+      return;
+    }
+    if (effectiveQuery === 'sql_query' && !getDataArg.trim()) {
+      setGetDataError('請輸入唯讀 SQL 查詢語句（SELECT / WITH / PRAGMA）');
+      return;
+    }
+
     setGetDataBusy(true);
+    setShowSqlRawJson(false);
     setGetDataResult(null);
     setGetDataError(null);
     const taskId = `getdata_${Date.now()}`;
@@ -456,7 +542,7 @@ const DeviceMonitoringV2 = () => {
       action: 'get_app_data',
       task_id: taskId,
       target_app: getDataTarget,
-      query: getDataQuery,
+      query: effectiveQuery,
     };
     if (getDataArg.trim()) payload.query_arg = getDataArg.trim();
     try {
@@ -489,6 +575,7 @@ const DeviceMonitoringV2 = () => {
         if (dataRow || statusRow) {
           setGetDataResult({ dataRow, statusRow });
           setGetDataBusy(false);
+          fetchCommandHistory(selectedDevice.android_id);
           return;
         }
       } catch (err) {
@@ -775,678 +862,1062 @@ const DeviceMonitoringV2 = () => {
         </div>
       )}
 
-      {/* ===================== 控制中心 Modal (保留原有的完整控制面板) ===================== */}
-      {selectedDevice && (
-        <div className="fixed z-10 inset-0 overflow-y-auto bg-slate-950/40 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-[2rem] max-w-5xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[90vh] border border-slate-200">
-            <div className="bg-indigo-600 px-6 py-4 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between text-white">
-              <div>
-                <h3 className="text-xl font-bold flex items-center gap-2"><Cpu className="w-5 h-5" /> 設備控制中心</h3>
-                <p className="text-indigo-200 text-sm">{selectedDevice.device_model} ({selectedDevice.android_id})</p>
-              </div>
-              <button onClick={closeDeviceDetails} className="text-white hover:text-gray-200 text-2xl font-bold">×</button>
-            </div>
-            <div className="p-6 overflow-y-auto flex-1 bg-gray-50">
-              <div className="bg-white p-5 rounded-lg shadow-sm border border-gray-200">
-                <div className="space-y-6">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <div className="bg-white p-4 rounded-[1.5rem] border border-slate-200 shadow-sm">
-                      <p className="text-xs uppercase tracking-[0.18em] text-slate-500">設備狀態</p>
-                      <p className="mt-3 text-xl font-semibold text-slate-900">{isOnline ? '線上' : '離線'}</p>
-                    </div>
-                    <div className="bg-white p-4 rounded-[1.5rem] border border-slate-200 shadow-sm">
-                      <p className="text-xs uppercase tracking-[0.18em] text-slate-500">電量</p>
-                      <p className="mt-3 text-xl font-semibold text-slate-900">{selectedDevice.battery_level ?? '-'}%</p>
-                    </div>
-                    <div className="bg-white p-4 rounded-[1.5rem] border border-slate-200 shadow-sm">
-                      <p className="text-xs uppercase tracking-[0.18em] text-slate-500">Wi-Fi</p>
-                      <p className="mt-3 text-xl font-semibold text-slate-900 break-all">{currentWifi || '未知'}</p>
-                      {!currentWifi && <p className="mt-1 text-xs text-slate-500">不是用 Wi-Fi，或設備的定位已關閉</p>}
-                    </div>
-                    <div className="bg-white p-4 rounded-[1.5rem] border border-slate-200 shadow-sm">
-                      <p className="text-xs uppercase tracking-[0.18em] text-slate-500">已安裝App總數</p>
-                      <p className="mt-3 text-xl font-semibold text-slate-900">{installedApps.length}</p>
-                    </div>
-                  </div>
-                  <div className="bg-white p-5 rounded-lg shadow-sm border border-gray-200">
-                    <div className="flex justify-between items-center mb-4 border-b pb-2">
-                      <h4 className="font-bold text-gray-800">遠端指令 (MDM 控制)</h4>
-                      {!isOnline && <span className="text-xs text-red-500 font-bold bg-red-50 px-2 py-1 rounded">設備離線中，指令已停用</span>}
-                    </div>
+      {/* ===================== 控制中心 Modal ===================== */}
+      {selectedDevice && (() => {
+        const selectedInstallBranchObj = availableBranches.find((b) => b.branch_name === selectedBranchName);
+        const availableInstallVersions = selectedInstallBranchObj?.version_history || [];
+        const selectedVersionObj = availableInstallVersions.find(
+          (v) => String(v.version_code) === String(selectedInstallVersionCode)
+        ) || (availableInstallVersions[0] || null);
+        const currentInstalledForSelectedApp = installedApps.find((a) => a.app_id === selectedInstallApp);
+        const installedVc = currentInstalledForSelectedApp
+          ? (currentInstalledForSelectedApp.current_version_code ?? currentInstalledForSelectedApp.version_code ?? null)
+          : null;
+        const targetInstallVc = selectedInstallVersionCode
+          ? Number(selectedInstallVersionCode)
+          : (availableInstallVersions[0]?.version_code ?? null);
+        const isDowngradeOrSame = installedVc !== null && targetInstallVc !== null && targetInstallVc <= installedVc;
 
-                    <div className="grid grid-cols-2 lg:grid-cols-3 gap-3">
-                      <button disabled={!isOnline} onClick={() => handleRemoteCommand('DC_restart')} className={`bg-red-50 text-red-700 hover:bg-red-100 p-4 rounded-[1.5rem] flex flex-col items-center justify-center border border-red-200 shadow-sm transition ${btnDisabledClass}`}>
-                        <RotateCcw className="w-6 h-6 mb-2" /> <span className="text-sm font-semibold">重啟</span>
-                      </button>
-                      <button
-                        disabled={!canResetPassword}
-                        title={resetPasswordBlockedReason}
-                        onClick={() => setShowResetPassword(true)}
-                        className={`bg-purple-50 text-purple-700 hover:bg-purple-100 p-4 rounded-[1.5rem] flex flex-col items-center justify-center border border-purple-200 shadow-sm transition ${!canResetPassword ? "opacity-50 cursor-not-allowed filter grayscale" : "hover:-translate-y-0.5 shadow-sm"}`}
-                      >
-                        <Lock className="w-6 h-6 mb-2" /> <span className="text-sm font-semibold">重設鎖屏密碼</span>
-                        {isOnline && resetPasswordBlockedReason && (
-                          <span className="mt-1 text-[10px] leading-tight text-center text-gray-500">{resetPasswordBlockedReason}</span>
-                        )}
-                      </button>
-                      <button
-                        disabled={!canSwitchWifi}
-                        title={switchWifiBlockedReason}
-                        onClick={() => setShowSwitchWifi(true)}
-                        className={`bg-sky-50 text-sky-700 hover:bg-sky-100 p-4 rounded-[1.5rem] flex flex-col items-center justify-center border border-sky-200 shadow-sm transition ${!canSwitchWifi ? "opacity-50 cursor-not-allowed filter grayscale" : "hover:-translate-y-0.5 shadow-sm"}`}
-                      >
-                        <Wifi className="w-6 h-6 mb-2" /> <span className="text-sm font-semibold">轉 Wi-Fi</span>
-                        {isOnline && switchWifiBlockedReason && (
-                          <span className="mt-1 text-[10px] leading-tight text-center text-gray-500">{switchWifiBlockedReason}</span>
-                        )}
-                      </button>
-                      <button disabled={!isOnline} onClick={() => handleRemoteCommand('sync_apps')} className={`bg-blue-50 text-blue-700 hover:bg-blue-100 p-4 rounded-[1.5rem] flex flex-col items-center justify-center border border-blue-200 shadow-sm transition ${btnDisabledClass}`}>
-                        <DownloadCloud className="w-6 h-6 mb-2" /> <span className="text-sm font-semibold">拉取更新</span>
-                      </button>
-                      <button disabled={!isOnline} onClick={() => handleRemoteCommand('fetch_logs')} className={`bg-slate-50 text-slate-700 hover:bg-slate-100 p-4 rounded-[1.5rem] flex flex-col items-center justify-center border border-slate-200 shadow-sm transition ${btnDisabledClass}`}>
-                        <SettingsIcon className="w-6 h-6 mb-2" /> <span className="text-sm font-semibold">提取 Log</span>
-                      </button>
-                      <button disabled={!isOnline} onClick={() => handleRemoteCommand('DC_play_sound')} className={`bg-yellow-50 text-yellow-700 hover:bg-yellow-100 p-4 rounded-[1.5rem] flex flex-col items-center justify-center border border-yellow-200 shadow-sm transition ${btnDisabledClass}`}>
-                        <Volume2 className="w-6 h-6 mb-2" /> <span className="text-sm font-semibold">播放聲音</span>
-                      </button>
-                      <button disabled={!isOnline} onClick={() => handleRemoteCommand('DC_stop_sound')} className={`bg-emerald-50 text-emerald-700 hover:bg-emerald-100 p-4 rounded-[1.5rem] flex flex-col items-center justify-center border border-emerald-200 shadow-sm transition ${btnDisabledClass}`}>
-                        <VolumeX className="w-6 h-6 mb-2" /> <span className="text-sm font-semibold">停止聲音</span>
-                      </button>
+        const tabBtnClass = (tabKey) =>
+          `px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition flex items-center gap-2 whitespace-nowrap ${
+            activeDeviceTab === tabKey
+              ? 'border-indigo-600 text-indigo-700 bg-indigo-50/60'
+              : 'border-transparent text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+          }`;
+
+        return (
+        <div className="fixed z-10 inset-0 overflow-y-auto bg-slate-950/50 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white rounded-[1.75rem] max-w-5xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[92vh] border border-slate-200">
+            {/* Header */}
+            <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 px-6 py-4 flex items-center justify-between gap-4 text-white">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <Cpu className="w-5 h-5 text-indigo-300 shrink-0" />
+                  <h3 className="text-lg sm:text-xl font-bold truncate">
+                    {selectedDevice.notes || selectedDevice.device_model || '未命名設備'}
+                  </h3>
+                  <span className={`inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-0.5 rounded-full border ${
+                    isOnline
+                      ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40'
+                      : 'bg-slate-700/60 text-slate-300 border-slate-500/40'
+                  }`}>
+                    <span className={`w-1.5 h-1.5 rounded-full ${isOnline ? 'bg-emerald-400 animate-pulse' : 'bg-slate-400'}`} />
+                    {isOnline ? '線上' : '離線'}
+                  </span>
+                </div>
+                <p className="text-slate-300 text-xs mt-1 font-mono truncate">
+                  {selectedDevice.device_model || '未知型號'} · ID: {selectedDevice.android_id}
+                </p>
+              </div>
+              <button
+                onClick={closeDeviceDetails}
+                className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center text-xl leading-none transition shrink-0"
+                title="關閉"
+              >
+                ×
+              </button>
+            </div>
+
+            {/* 4-KPI Summary Bar */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 px-6 py-3 bg-slate-50 border-b border-slate-200">
+              <div className="bg-white px-3.5 py-2.5 rounded-xl border border-slate-200/80 flex items-center justify-between">
+                <div>
+                  <p className="text-[11px] text-slate-500 font-medium">連線狀態</p>
+                  <p className={`text-sm font-bold mt-0.5 ${isOnline ? 'text-emerald-600' : 'text-slate-500'}`}>
+                    {isOnline ? '即時連線中' : '已離線'}
+                  </p>
+                </div>
+                <span className={`w-2.5 h-2.5 rounded-full ${isOnline ? 'bg-emerald-500' : 'bg-slate-300'}`} />
+              </div>
+
+              <div className="bg-white px-3.5 py-2.5 rounded-xl border border-slate-200/80 flex items-center justify-between">
+                <div>
+                  <p className="text-[11px] text-slate-500 font-medium">設備電量</p>
+                  <p className={`text-sm font-bold mt-0.5 ${(selectedDevice.battery_level ?? 100) > 20 ? 'text-slate-900' : 'text-red-600'}`}>
+                    {selectedDevice.battery_level ?? '-'}%
+                  </p>
+                </div>
+                <Battery className={`w-5 h-5 ${(selectedDevice.battery_level ?? 100) > 20 ? 'text-emerald-500' : 'text-red-500'}`} />
+              </div>
+
+              <div className="bg-white px-3.5 py-2.5 rounded-xl border border-slate-200/80 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-[11px] text-slate-500 font-medium">目前 Wi-Fi</p>
+                  <p className="text-sm font-bold text-slate-900 mt-0.5 truncate" title={currentWifi || '未知（或未開定位）'}>
+                    {currentWifi || '未知'}
+                  </p>
+                </div>
+                <Wifi className="w-5 h-5 text-sky-500 shrink-0" />
+              </div>
+
+              <div className="bg-white px-3.5 py-2.5 rounded-xl border border-slate-200/80 flex items-center justify-between">
+                <div>
+                  <p className="text-[11px] text-slate-500 font-medium">已安裝 App</p>
+                  <p className="text-sm font-bold text-slate-900 mt-0.5">{installedApps.length} 個</p>
+                </div>
+                <Smartphone className="w-5 h-5 text-indigo-500" />
+              </div>
+            </div>
+
+            {/* Tab Bar */}
+            <div className="flex overflow-x-auto bg-white border-b border-slate-200 px-4 sm:px-6">
+              <button type="button" onClick={() => setActiveDeviceTab('control')} className={tabBtnClass('control')}>
+                <Cpu className="w-4 h-4" />
+                <span>控制與部署</span>
+              </button>
+              <button type="button" onClick={() => setActiveDeviceTab('apps')} className={tabBtnClass('apps')}>
+                <Smartphone className="w-4 h-4" />
+                <span>已安裝 App & Config</span>
+                <span className="text-[11px] px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-700 font-mono">
+                  {installedApps.length}
+                </span>
+              </button>
+              <button type="button" onClick={() => setActiveDeviceTab('history')} className={tabBtnClass('history')}>
+                <Clock className="w-4 h-4" />
+                <span>指令紀錄</span>
+                {pendingCommands.length > 0 ? (
+                  <span className="text-[11px] px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-800 font-mono">
+                    {pendingCommands.length} 待補
+                  </span>
+                ) : (
+                  <span className="text-[11px] px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-700 font-mono">
+                    {commandHistory.length}
+                  </span>
+                )}
+              </button>
+              <button type="button" onClick={() => setActiveDeviceTab('location')} className={tabBtnClass('location')}>
+                <MapPin className="w-4 h-4" />
+                <span>定位軌跡</span>
+              </button>
+            </div>
+
+            {/* Tab Content Area */}
+            <div className="p-5 sm:p-6 overflow-y-auto flex-1 bg-slate-50/80 space-y-5">
+              {/* ===== TAB 1: 控制與部署 ===== */}
+              {activeDeviceTab === 'control' && (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                  {/* 左側：遠端控制面板 */}
+                  <div className="lg:col-span-7 space-y-4">
+                    {/* 螢幕遠端控制焦點卡片 */}
+                    <div className="bg-gradient-to-r from-purple-600 to-indigo-600 rounded-2xl p-5 text-white shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div>
+                        <h4 className="font-bold text-base flex items-center gap-2">
+                          <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
+                          </svg>
+                          螢幕遠端控制
+                        </h4>
+                        <p className="text-xs text-indigo-100 mt-1">
+                          即時檢視畫面並遠端操作觸控、按鍵與文字輸入
+                        </p>
+                      </div>
                       <button
                         disabled={!isOnline}
-                        onClick={openGetAppData}
-                        className={`bg-teal-50 text-teal-700 hover:bg-teal-100 p-4 rounded-[1.5rem] flex flex-col items-center justify-center border border-teal-200 shadow-sm transition ${btnDisabledClass}`}
+                        onClick={() => setShowScreenControl(true)}
+                        className={`shrink-0 px-4 py-2.5 rounded-xl font-semibold text-sm bg-white text-indigo-700 shadow transition ${
+                          isOnline ? 'hover:bg-indigo-50' : 'opacity-50 cursor-not-allowed'
+                        }`}
                       >
-                        <Database className="w-6 h-6 mb-2" /> <span className="text-sm font-semibold">查詢 App 資料</span>
+                        {isOnline ? '啟動螢幕控制' : '設備離線中'}
                       </button>
-                    <button
-                      disabled={!isOnline}
-                      onClick={() => handleRemoteCommand('DC_emergency_release', { secret: "5HVQIGH2zJHr6FTFnBoUEzzZi52ZU2dM" })}
-                      className={`bg-orange-50 text-orange-700 hover:bg-orange-100 p-3 rounded flex flex-col items-center justify-center border border-orange-200 transition ${btnDisabledClass}`}
-                    >
-                      <span className="text-xl mb-1">🚨</span>
-                      <span className="text-xs font-medium">緊急解除鎖定</span>
-                    </button>
+                    </div>
+
+                    {/* 系統與裝置控制 + 診斷與同步工具 */}
+                    <div className="bg-white p-5 rounded-2xl shadow-sm border border-slate-200 space-y-5">
+                      <div className="flex justify-between items-center border-b border-slate-100 pb-2.5">
+                        <h4 className="font-bold text-slate-800 text-sm">遠端指令 (MDM 控制)</h4>
+                        {!isOnline && (
+                          <span className="text-xs text-red-600 font-semibold bg-red-50 border border-red-200 px-2.5 py-0.5 rounded-full">
+                            設備離線中，即時指令已停用
+                          </span>
+                        )}
+                      </div>
+
+                      <div>
+                        <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2.5">
+                          系統與安全控制
+                        </p>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                          <button disabled={!isOnline} onClick={() => handleRemoteCommand('DC_restart')} className={`bg-red-50 text-red-700 hover:bg-red-100 p-3.5 rounded-2xl flex flex-col items-center justify-center border border-red-200 transition ${btnDisabledClass}`}>
+                            <RotateCcw className="w-5 h-5 mb-1.5" />
+                            <span className="text-xs font-semibold">重啟裝置</span>
+                          </button>
+
+                          <button
+                            disabled={!canResetPassword}
+                            title={resetPasswordBlockedReason}
+                            onClick={() => setShowResetPassword(true)}
+                            className={`bg-purple-50 text-purple-700 hover:bg-purple-100 p-3.5 rounded-2xl flex flex-col items-center justify-center border border-purple-200 transition ${!canResetPassword ? 'opacity-50 cursor-not-allowed filter grayscale' : 'hover:-translate-y-0.5 shadow-sm'}`}
+                          >
+                            <Lock className="w-5 h-5 mb-1.5" />
+                            <span className="text-xs font-semibold">重設鎖屏密碼</span>
+                            {isOnline && resetPasswordBlockedReason && (
+                              <span className="mt-1 text-[10px] leading-tight text-center text-gray-500">{resetPasswordBlockedReason}</span>
+                            )}
+                          </button>
+
+                          <button
+                            disabled={!canSwitchWifi}
+                            title={switchWifiBlockedReason}
+                            onClick={() => setShowSwitchWifi(true)}
+                            className={`bg-sky-50 text-sky-700 hover:bg-sky-100 p-3.5 rounded-2xl flex flex-col items-center justify-center border border-sky-200 transition ${!canSwitchWifi ? 'opacity-50 cursor-not-allowed filter grayscale' : 'hover:-translate-y-0.5 shadow-sm'}`}
+                          >
+                            <Wifi className="w-5 h-5 mb-1.5" />
+                            <span className="text-xs font-semibold">切換 Wi-Fi</span>
+                            {isOnline && switchWifiBlockedReason && (
+                              <span className="mt-1 text-[10px] leading-tight text-center text-gray-500">{switchWifiBlockedReason}</span>
+                            )}
+                          </button>
+
+                          <button
+                            disabled={!isOnline}
+                            onClick={() => handleRemoteCommand('DC_emergency_release', { secret: "5HVQIGH2zJHr6FTFnBoUEzzZi52ZU2dM" })}
+                            className={`bg-orange-50 text-orange-700 hover:bg-orange-100 p-3.5 rounded-2xl flex flex-col items-center justify-center border border-orange-200 transition ${btnDisabledClass}`}
+                          >
+                            <ShieldOff className="w-5 h-5 mb-1.5" />
+                            <span className="text-xs font-semibold">緊急解除鎖定</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2.5">
+                          診斷、查詢與同步
+                        </p>
+                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                          <button
+                            disabled={!isOnline}
+                            onClick={openGetAppData}
+                            className={`bg-teal-50 text-teal-700 hover:bg-teal-100 p-3.5 rounded-2xl flex flex-col items-center justify-center border border-teal-200 transition ${btnDisabledClass}`}
+                          >
+                            <Database className="w-5 h-5 mb-1.5" />
+                            <span className="text-xs font-semibold">查詢 App 資料</span>
+                          </button>
+
+                          <button disabled={!isOnline} onClick={() => handleRemoteCommand('sync_apps')} className={`bg-blue-50 text-blue-700 hover:bg-blue-100 p-3.5 rounded-2xl flex flex-col items-center justify-center border border-blue-200 transition ${btnDisabledClass}`}>
+                            <DownloadCloud className="w-5 h-5 mb-1.5" />
+                            <span className="text-xs font-semibold">同步清單</span>
+                          </button>
+
+                          <button disabled={!isOnline} onClick={() => handleRemoteCommand('fetch_logs')} className={`bg-slate-50 text-slate-700 hover:bg-slate-100 p-3.5 rounded-2xl flex flex-col items-center justify-center border border-slate-200 transition ${btnDisabledClass}`}>
+                            <SettingsIcon className="w-5 h-5 mb-1.5" />
+                            <span className="text-xs font-semibold">提取 Log</span>
+                          </button>
+
+                          <button disabled={!isOnline} onClick={() => handleRemoteCommand('DC_play_sound')} className={`bg-amber-50 text-amber-700 hover:bg-amber-100 p-3.5 rounded-2xl flex flex-col items-center justify-center border border-amber-200 transition ${btnDisabledClass}`}>
+                            <Volume2 className="w-5 h-5 mb-1.5" />
+                            <span className="text-xs font-semibold">播放聲音</span>
+                          </button>
+
+                          <button disabled={!isOnline} onClick={() => handleRemoteCommand('DC_stop_sound')} className={`bg-emerald-50 text-emerald-700 hover:bg-emerald-100 p-3.5 rounded-2xl flex flex-col items-center justify-center border border-emerald-200 transition ${btnDisabledClass}`}>
+                            <VolumeX className="w-5 h-5 mb-1.5" />
+                            <span className="text-xs font-semibold">停止聲音</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
                   </div>
 
-                  {showSwitchWifi && (
-                    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 px-4">
-                      <div className="bg-white rounded-lg shadow-xl w-full max-w-sm p-6">
-                        <h4 className="font-bold text-gray-800 mb-1">轉 Wi-Fi</h4>
-                        <p className="text-xs text-gray-500 mb-4 break-all">
-                          設備：{selectedDevice.notes || selectedDevice.device_model} ({selectedDevice.android_id})<br />
-                          目前 Wi-Fi：{currentWifi || '未知'}
-                        </p>
-                        <label className="block text-sm text-gray-700 mb-1" htmlFor="switch-wifi-name">Wi-Fi 名稱</label>
-                        <input
-                          id="switch-wifi-name"
-                          type="text"
-                          autoComplete="off"
-                          autoFocus
-                          value={wifiName}
-                          onChange={(e) => setWifiName(e.target.value)}
-                          className="w-full border border-gray-300 rounded p-2 text-sm focus:ring-sky-500"
-                        />
-                        {wifiName !== '' && !wifiNameOk && <p className="text-xs text-red-600 mt-1">名稱太長（中文字每個算 3 個字元，上限 32）</p>}
-                        {wifiName !== '' && wifiName === currentWifi && <p className="text-xs text-red-600 mt-1">設備已經連著這個 Wi-Fi</p>}
-                        <label className="block text-sm text-gray-700 mb-1 mt-3" htmlFor="switch-wifi-password">Wi-Fi 密碼</label>
-                        <input
-                          id="switch-wifi-password"
-                          type="text"
-                          autoComplete="off"
-                          maxLength={63}
-                          value={wifiPassword}
-                          onChange={(e) => setWifiPassword(e.target.value)}
-                          className="w-full border border-gray-300 rounded p-2 text-sm font-mono focus:ring-sky-500"
-                        />
-                        {!wifiPasswordOk && <p className="text-xs text-red-600 mt-1">密碼要 8 到 63 個半形字元</p>}
-                        <p className="text-xs text-gray-500 mt-2">
-                          密碼可以留空：沒有密碼的 Wi-Fi，或設備已經儲存過的 Wi-Fi。<br />
-                          在新 Wi-Fi 上連不到後台，設備約 90 秒後會自動轉回原本的 Wi-Fi。系統不會保存這組密碼。
-                        </p>
-                        <div className="mt-5 flex justify-end gap-2">
-                          <button onClick={closeSwitchWifi} className="px-4 py-2 rounded text-sm border border-gray-300 text-gray-700 hover:bg-gray-50">取消</button>
-                          <button
-                            disabled={!wifiNameOk || !wifiPasswordOk || wifiName === currentWifi}
-                            onClick={handleSwitchWifi}
-                            className="px-4 py-2 rounded text-sm font-medium bg-sky-600 text-white hover:bg-sky-700 disabled:opacity-50 disabled:cursor-not-allowed"
-                          >
-                            轉 Wi-Fi
-                          </button>
-                        </div>
-                      </div>
+                  {/* 右側：推送並安裝應用程式（支援指定版本） */}
+                  <div className="lg:col-span-5 bg-white p-5 rounded-2xl shadow-sm border border-slate-200 space-y-4">
+                    <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
+                      <h4 className="font-bold text-slate-800 text-sm flex items-center gap-2">
+                        <DownloadCloud className="w-4 h-4 text-indigo-600" />
+                        推送並安裝應用程式
+                      </h4>
+                      {installedVc !== null && (
+                        <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                          裝置目前 v{installedVc}
+                        </span>
+                      )}
                     </div>
-                  )}
 
-                  {showResetPassword && (
-                    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 px-4">
-                      <div className="bg-white rounded-lg shadow-xl w-full max-w-sm p-6">
-                        <h4 className="font-bold text-gray-800 mb-1">重設鎖定畫面密碼</h4>
-                        <p className="text-xs text-gray-500 mb-4 break-all">
-                          設備：{selectedDevice.notes || selectedDevice.device_model} ({selectedDevice.android_id})
-                        </p>
-                        <label className="block text-sm text-gray-700 mb-1" htmlFor="new-lock-password">新密碼（4 到 8 位數字）</label>
-                        <input
-                          id="new-lock-password"
-                          type="text"
-                          inputMode="numeric"
-                          autoComplete="off"
-                          autoFocus
-                          maxLength={8}
-                          value={newLockPassword}
-                          onChange={(e) => setNewLockPassword(e.target.value.replace(/[^0-9]/g, ''))}
-                          className="w-full border border-gray-300 rounded p-2 text-lg tracking-widest font-mono focus:ring-purple-500"
-                        />
-                        <p className="text-xs text-gray-500 mt-2">送出後設備會立即鎖定。系統不會保存這組密碼，請自行告知現場人員。</p>
-                        <div className="mt-5 flex justify-end gap-2">
-                          <button onClick={closeResetPassword} className="px-4 py-2 rounded text-sm border border-gray-300 text-gray-700 hover:bg-gray-50">取消</button>
-                          <button
-                            disabled={!/^[0-9]{4,8}$/.test(newLockPassword)}
-                            onClick={handleResetLockScreenPassword}
-                            className="px-4 py-2 rounded text-sm font-medium bg-purple-600 text-white hover:bg-purple-700 disabled:opacity-50 disabled:cursor-not-allowed"
-                          >
-                            重設密碼
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  {showGetAppData && (() => {
-                    const queries = GET_APP_DATA_QUERIES[getDataTarget] || [];
-                    const activeQuery = queries.find((q) => q.value === getDataQuery) || queries[0];
-                    return (
-                      <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 px-4">
-                        <div className="bg-white rounded-lg shadow-xl w-full max-w-2xl p-6 max-h-[90vh] overflow-y-auto">
-                          <h4 className="font-bold text-gray-800 mb-1">查詢 App 資料 (get_app_data)</h4>
-                          <p className="text-xs text-gray-500 mb-4 break-all">
-                            設備：{selectedDevice.notes || selectedDevice.device_model} ({selectedDevice.android_id})
-                          </p>
-
-                          <label className="block text-sm text-gray-700 mb-1">目標 App</label>
-                          <select
-                            value={getDataTarget}
-                            onChange={(e) => {
-                              const next = e.target.value;
-                              setGetDataTarget(next);
-                              const first = GET_APP_DATA_QUERIES[next]?.[0]?.value || '';
-                              setGetDataQuery(first);
-                              setGetDataArg('');
-                              setGetDataResult(null);
-                              setGetDataError(null);
-                            }}
-                            disabled={getDataBusy}
-                            className="w-full border border-gray-300 rounded p-2 text-sm focus:ring-teal-500"
-                          >
-                            <option value={MDM_APP_ID}>MDMApp 自己 ({MDM_APP_ID})</option>
-                            <option value={TEST_APP_ID}>TestApp ({TEST_APP_ID})</option>
-                          </select>
-
-                          <label className="block text-sm text-gray-700 mb-1 mt-3">查詢類型</label>
-                          <select
-                            value={getDataQuery}
-                            onChange={(e) => {
-                              setGetDataQuery(e.target.value);
-                              setGetDataArg('');
-                              setGetDataResult(null);
-                              setGetDataError(null);
-                            }}
-                            disabled={getDataBusy}
-                            className="w-full border border-gray-300 rounded p-2 text-sm focus:ring-teal-500"
-                          >
-                            {queries.map((q) => (
-                              <option key={q.value} value={q.value}>{q.label}</option>
-                            ))}
-                          </select>
-
-                          {activeQuery?.hasArg && (
-                            <>
-                              <label className="block text-sm text-gray-700 mb-1 mt-3">參數 (query_arg)</label>
-                              <input
-                                type="text"
-                                value={getDataArg}
-                                onChange={(e) => setGetDataArg(e.target.value)}
-                                placeholder={activeQuery.argPlaceholder || ''}
-                                disabled={getDataBusy}
-                                className="w-full border border-gray-300 rounded p-2 text-sm font-mono focus:ring-teal-500"
-                              />
-                            </>
-                          )}
-
-                          <div className="mt-4 flex justify-end gap-2">
-                            <button
-                              onClick={closeGetAppData}
-                              disabled={getDataBusy}
-                              className="px-4 py-2 rounded text-sm border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-50"
-                            >
-                              關閉
-                            </button>
-                            <button
-                              onClick={handleGetAppData}
-                              disabled={getDataBusy || !getDataQuery}
-                              className="px-4 py-2 rounded text-sm font-medium bg-teal-600 text-white hover:bg-teal-700 disabled:opacity-50"
-                            >
-                              {getDataBusy ? '查詢中…' : '送出'}
-                            </button>
-                          </div>
-
-                          {getDataError && (
-                            <div className="mt-4 bg-red-50 border border-red-200 text-red-700 text-xs p-3 rounded">
-                              {getDataError}
-                            </div>
-                          )}
-                          {getDataResult && (
-                            <div className="mt-4 space-y-3">
-                              {getDataResult.statusRow && (
-                                <div className={`text-xs p-2 rounded border ${
-                                  getDataResult.statusRow.result_data?.status === 'completed'
-                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                                    : 'bg-red-50 border-red-200 text-red-700'
-                                }`}>
-                                  status={getDataResult.statusRow.result_data?.status}
-                                  {getDataResult.statusRow.result_data?.msg
-                                    ? ` · ${getDataResult.statusRow.result_data.msg}` : ''}
-                                </div>
-                              )}
-                              {getDataResult.dataRow && (
-                                <div>
-                                  <div className="text-xs text-gray-500 mb-1">
-                                    action={getDataResult.dataRow.action} · task_id={getDataResult.dataRow.task_id} ·
-                                    created_at={getDataResult.dataRow.created_at}
-                                  </div>
-                                  <pre className="bg-slate-900 text-slate-100 text-xs p-3 rounded max-h-[40vh] overflow-auto whitespace-pre-wrap break-all">
-{JSON.stringify(getDataResult.dataRow.result_data, null, 2)}
-                                  </pre>
-                                </div>
-                              )}
-                              {!getDataResult.dataRow && getDataResult.statusRow?.result_data?.status === 'failed' && (
-                                <p className="text-xs text-gray-500">沒有收到資料 row。可能是指令失敗、或 target_app 未安裝/未回應。</p>
-                              )}
-                            </div>
-                          )}
-                          <p className="text-xs text-gray-500 mt-3">
-                            說明：MDMApp 自己的查詢會直接讀 Room DB。TestApp 的查詢會由 MDMApp 轉發 broadcast 給 TestApp 讀其 Room DB，再回送到後端 <code>device_command_results</code>。上限等待 20 秒。
-                          </p>
-                        </div>
-                      </div>
-                    );
-                  })()}
-                  <div className="mt-4 pt-4 border-t border-gray-100">
-                    <h5 className="text-sm font-bold text-gray-700 mb-2">推送並安裝應用程式</h5>
-                    <div className="flex flex-col gap-2">
-                      <select disabled={!isOnline} value={selectedInstallApp} onChange={(e) => setSelectedInstallApp(e.target.value)} className={`border border-gray-300 rounded p-2 text-sm focus:ring-indigo-500 ${!isOnline && 'bg-gray-100 opacity-50 cursor-not-allowed'}`}>
-                        {storeApps.map(app => (
-                          <option key={app.app_id} value={app.app_id}>{app.name} ({app.app_id})</option>
-                        ))}
-                      </select>
-                      <div className="flex gap-2">
-                        <select disabled={!isOnline || availableBranches.length === 0} value={selectedBranchName} onChange={(e) => setSelectedBranchName(e.target.value)} className={`flex-1 border border-gray-300 rounded p-2 text-sm focus:ring-indigo-500 ${(!isOnline || availableBranches.length === 0) && 'bg-gray-100 opacity-50 cursor-not-allowed'}`}>
-                          <option value="">請選擇分支...</option>
-                          {availableBranches.map(b => (
-                            <option key={b.branch_name} value={b.branch_name}>{b.branch_name}</option>
+                    <div className="space-y-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 mb-1">1. 選擇應用程式</label>
+                        <select
+                          disabled={!isOnline}
+                          value={selectedInstallApp}
+                          onChange={(e) => setSelectedInstallApp(e.target.value)}
+                          className={`w-full border border-slate-300 rounded-xl p-2.5 text-sm bg-slate-50 focus:ring-2 focus:ring-indigo-100 focus:border-indigo-500 ${!isOnline && 'opacity-50 cursor-not-allowed'}`}
+                        >
+                          {storeApps.map((app) => (
+                            <option key={app.app_id} value={app.app_id}>
+                              {app.name} ({app.app_id})
+                            </option>
                           ))}
                         </select>
-                        <button disabled={!isOnline || !selectedBranchName} onClick={() => handleRemoteCommand('AC_app_install', { target_app: selectedInstallApp, branch_name: selectedBranchName })} className={`bg-indigo-600 text-white px-4 py-2 rounded text-sm font-medium hover:bg-indigo-700 transition ${btnDisabledClass} disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap`}>
-                          派發安裝
-                        </button>
                       </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 mb-1">2. 選擇分支 (Branch)</label>
+                        <select
+                          disabled={!isOnline || availableBranches.length === 0}
+                          value={selectedBranchName}
+                          onChange={(e) => {
+                            setSelectedBranchName(e.target.value);
+                            setSelectedInstallVersionCode('');
+                          }}
+                          className={`w-full border border-slate-300 rounded-xl p-2.5 text-sm bg-slate-50 focus:ring-2 focus:ring-indigo-100 focus:border-indigo-500 ${(!isOnline || availableBranches.length === 0) && 'opacity-50 cursor-not-allowed'}`}
+                        >
+                          <option value="">請選擇分支...</option>
+                          {availableBranches.map((b) => (
+                            <option key={b.branch_name} value={b.branch_name}>
+                              {b.branch_name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 mb-1">3. 選擇推送版本</label>
+                        <select
+                          disabled={!isOnline || !selectedBranchName || availableInstallVersions.length === 0}
+                          value={selectedInstallVersionCode}
+                          onChange={(e) => setSelectedInstallVersionCode(e.target.value)}
+                          className={`w-full border border-slate-300 rounded-xl p-2.5 text-sm bg-slate-50 focus:ring-2 focus:ring-indigo-100 focus:border-indigo-500 ${(!isOnline || !selectedBranchName || availableInstallVersions.length === 0) && 'opacity-50 cursor-not-allowed'}`}
+                        >
+                          <option value="">
+                            最新版本（自動選擇{availableInstallVersions[0] ? ` · v${availableInstallVersions[0].version_name} / code ${availableInstallVersions[0].version_code}` : ''}）
+                          </option>
+                          {availableInstallVersions.map((v, idx) => {
+                            const tags = [];
+                            if (idx === 0) tags.push('最新');
+                            if (v.is_scheduled_pending) tags.push('定時排程中');
+                            if (installedVc === v.version_code) tags.push('目前已安裝');
+                            const suffix = tags.length > 0 ? ` [${tags.join(' · ')}]` : '';
+                            return (
+                              <option key={v.version_code} value={String(v.version_code)}>
+                                v{v.version_name} (code {v.version_code}){suffix}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+
+                      {selectedVersionObj && (
+                        <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs text-slate-600 space-y-1">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-800">
+                              將派發：v{selectedVersionObj.version_name} (code {selectedVersionObj.version_code})
+                            </span>
+                            {selectedVersionObj.created_at && (
+                              <span className="text-[11px] text-slate-400">
+                                {new Date(selectedVersionObj.created_at).toLocaleDateString('zh-HK')}
+                              </span>
+                            )}
+                          </div>
+                          {selectedVersionObj.release_notes && (
+                            <p className="text-[11px] text-slate-600 whitespace-pre-wrap line-clamp-3">
+                              {selectedVersionObj.release_notes}
+                            </p>
+                          )}
+                        </div>
+                      )}
+
+                      {isDowngradeOrSame && (
+                        <div className="rounded-xl bg-amber-50 border border-amber-200 p-2.5 text-xs text-amber-800">
+                          ⚠️ 裝置目前已安裝 <b>v{installedVc}</b>，選擇版本 <b>v{targetInstallVc}</b> 不高於目前版本。Android 不允許直接降版或同版覆蓋，若需安裝舊版請先到「已安裝 App & Config」分頁卸載。
+                        </div>
+                      )}
+
+                      <button
+                        disabled={!isOnline || !selectedBranchName}
+                        onClick={() => {
+                          const extraData = {
+                            target_app: selectedInstallApp,
+                            branch_name: selectedBranchName,
+                          };
+                          if (selectedInstallVersionCode) {
+                            extraData.version_code = Number(selectedInstallVersionCode);
+                          }
+                          handleRemoteCommand('AC_app_install', extraData);
+                        }}
+                        className={`w-full bg-indigo-600 text-white px-4 py-2.5 rounded-xl text-sm font-semibold hover:bg-indigo-700 transition shadow-sm ${btnDisabledClass} disabled:opacity-50 disabled:cursor-not-allowed`}
+                      >
+                        {selectedInstallVersionCode
+                          ? `派發安裝指定版本 (code ${selectedInstallVersionCode})`
+                          : '派發安裝最新版本'}
+                      </button>
                     </div>
                   </div>
                 </div>
-                </div>
+              )}
 
-                              <div className="bg-white p-5 rounded-lg shadow-sm border border-gray-200">
-                <h4 className="font-bold text-gray-800 mb-4 border-b pb-2 flex items-center">
-                  <History className="w-5 h-5 mr-2 text-indigo-500" /> 歷史座標軌跡
-                </h4>
-
-                <div className="mb-4">
-                  <DatePicker
-                    ref={datePickerRef}
-                    selected={selectedDate}
-                    onChange={(date) => {
-                      if (!date) return;
-                      setSelectedDate(date);
-                    }}
-                    dateFormat="yyyy-MM-dd"
-                    placeholderText="查詢日期"
-                    className="w-full rounded-2xl border border-slate-300 bg-slate-50 px-4 py-2 text-sm text-slate-700 shadow-sm focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
-                    shouldCloseOnSelect={true}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        const inputValue = e.target.value;
-                        const parsedDate = new Date(inputValue);
-
-                        if (!isNaN(parsedDate.getTime())) {
-                          setSelectedDate(parsedDate);
-                        }
-
-                        if (datePickerRef.current) {
-                          datePickerRef.current.setOpen(false);
-                        }
-                        e.target.blur();
-                      }
-                    }}
-                  />
-                  {!selectedDate ? (
-                    <p className="mt-2 text-xs text-slate-500">輸入日期後可檢視該日的歷史軌跡。</p>
+              {/* ===== TAB 2: 已安裝 App & Config ===== */}
+              {activeDeviceTab === 'apps' && (
+                <div className="bg-white p-5 rounded-2xl shadow-sm border border-slate-200">
+                  <div className="flex items-center justify-between mb-4 border-b border-slate-100 pb-2.5">
+                    <h4 className="font-bold text-slate-800 flex items-center gap-2">
+                      <Smartphone className="w-4 h-4 text-indigo-600" />
+                      已安裝的企業應用程式
+                    </h4>
+                    <span className="text-xs text-slate-500">共 {installedApps.length} 個</span>
+                  </div>
+                  {loadingDetails ? (
+                    <p className="text-gray-500 text-sm">同步中...</p>
                   ) : (
-                    null
+                    <div className="space-y-3">
+                      {installedApps.length > 0 ? installedApps.map((app) => (
+                        <div key={app.app_id} className="flex flex-col p-4 bg-slate-50/70 rounded-2xl border border-slate-200">
+                          <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
+                            <div>
+                              <div className="font-bold text-slate-900">{app.name}</div>
+                              <div className="text-xs text-slate-500 font-mono">{app.app_id}</div>
+                            </div>
+                            <div className="self-start sm:self-auto">
+                              <span className="bg-emerald-100 text-emerald-800 text-xs px-2.5 py-1 rounded-full font-mono border border-emerald-200">
+                                v{app.current_version_code || app.version_code}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 mt-3 pt-3 border-t border-slate-200">
+                            <button
+                              onClick={() => handleManageConfig(app.app_id)}
+                              className="text-xs bg-indigo-100 text-indigo-700 hover:bg-indigo-200 px-3 py-1.5 rounded-lg font-medium transition flex items-center"
+                            >
+                              ⚙️ Config
+                            </button>
+
+                            {app.app_id !== 'com.kowloondairy.mdmapp' && (
+                              <button
+                                onClick={() => handleRemoteCommand('AC_app_uninstall', { target_app: app.app_id })}
+                                className="text-xs bg-red-100 text-red-700 hover:bg-red-200 px-3 py-1.5 rounded-lg font-medium transition flex items-center"
+                                title="遠端卸載此 App"
+                              >
+                                🗑️ 卸載
+                              </button>
+                            )}
+                          </div>
+
+                          {/* Config JSON 編輯區塊 */}
+                          {editingConfigAppId === app.app_id && (
+                            <div className="mt-3 border-t pt-3 border-slate-200">
+                              <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-2 gap-2">
+                                <div className="flex flex-col gap-0.5">
+                                  <span className="text-xs font-semibold text-gray-600">編輯 Config (JSON格式):</span>
+                                  <span className="text-[11px] text-slate-500">
+                                    最後同步：{currentConfigUpdatedAt
+                                      ? new Date(currentConfigUpdatedAt).toLocaleString('zh-HK', { hour12: false })
+                                      : '尚未同步'}
+                                  </span>
+                                </div>
+                                <div className="flex gap-2 w-full sm:w-auto">
+                                  <button
+                                    onClick={() => { setEditingConfigAppId(null); setCurrentConfigUpdatedAt(null); setPendingUpdatedAt(null); }}
+                                    className="flex-1 sm:flex-none text-xs px-3 py-1.5 border rounded-lg hover:bg-gray-100"
+                                  >
+                                    取消
+                                  </button>
+                                  <button
+                                    onClick={handleSaveAndPushConfig}
+                                    className="flex-1 sm:flex-none text-xs bg-indigo-600 text-white px-3 py-1.5 rounded-lg hover:bg-indigo-700"
+                                  >
+                                    儲存並推播
+                                  </button>
+                                </div>
+                              </div>
+
+                              {pendingUpdatedAt && pendingUpdatedAt !== currentConfigUpdatedAt && (
+                                <div className="mb-2 flex items-center justify-between gap-2 bg-amber-50 border border-amber-200 text-amber-800 text-xs rounded-lg p-2">
+                                  <span>
+                                    設備已於 {new Date(pendingUpdatedAt).toLocaleString('zh-HK', { hour12: false })} 回推新設定，textarea 內的內容可能已過時。
+                                  </span>
+                                  <button
+                                    onClick={reloadCurrentConfig}
+                                    className="shrink-0 px-2 py-1 bg-amber-600 text-white rounded hover:bg-amber-700"
+                                  >
+                                    重新載入
+                                  </button>
+                                </div>
+                              )}
+
+                              {/* MDMApp 專用：Pro / Dev Domain 快捷鈕 */}
+                              {app.app_id === MDM_APP_ID && (() => {
+                                const active = currentDomainPreset();
+                                const base = "text-xs px-3 py-1 rounded-full border transition";
+                                const activeCls = "bg-indigo-600 text-white border-indigo-600";
+                                const idleCls = "bg-white text-slate-700 border-slate-300 hover:bg-slate-50";
+                                return (
+                                  <div className="flex flex-wrap items-center gap-2 mb-2">
+                                    <span className="text-xs text-slate-500">環境：</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => applyDomainPreset('pro')}
+                                      className={`${base} ${active === 'pro' ? activeCls : idleCls}`}
+                                      title={`${DOMAIN_PRESETS.pro.api_domain} / ${DOMAIN_PRESETS.pro.ws_domain}`}
+                                    >
+                                      Pro（正式）
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => applyDomainPreset('dev')}
+                                      className={`${base} ${active === 'dev' ? activeCls : idleCls}`}
+                                      title={`${DOMAIN_PRESETS.dev.api_domain} / ${DOMAIN_PRESETS.dev.ws_domain}`}
+                                    >
+                                      Dev（開發）
+                                    </button>
+                                    {active === null && (
+                                      <span className="text-[11px] text-amber-600 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
+                                        自訂 Domain
+                                      </span>
+                                    )}
+                                  </div>
+                                );
+                              })()}
+                              <textarea
+                                className="w-full h-36 bg-slate-900 text-emerald-400 font-mono text-xs p-3 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                                value={currentConfigText}
+                                onChange={(e) => setCurrentConfigText(e.target.value)}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      )) : (
+                        <div className="text-center py-8 text-gray-400 border-2 border-dashed rounded-2xl">
+                          此設備尚未安裝任何被控端 App
+                        </div>
+                      )}
+                    </div>
                   )}
                 </div>
-                {selectedDate ? (
-                  <div className="mb-6 map-container-styled h-[600px] overflow-hidden">
-                    {filteredHistory.length > 0 ? (
-                      <LocationMap locationHistory={filteredHistory} selectedDate={selectedDate} />
-                    ) : (
-                      <div className="flex h-full flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50 text-slate-500">
-                        <p className="text-sm font-medium">該日期尚無 GPS 軌跡</p>
-                        <p className="mt-2 text-xs">請選擇其他有資料的日期。</p>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  null
-                )}
+              )}
 
+              {/* ===== TAB 3: 指令執行紀錄 ===== */}
+              {activeDeviceTab === 'history' && (
+                <div className="bg-white p-5 rounded-2xl shadow-sm border border-slate-200">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4 border-b border-slate-100 pb-2.5">
+                    <div className="flex items-center gap-2">
+                      <h4 className="font-bold text-slate-800 flex items-center">
+                        <Clock className="w-5 h-5 mr-2 text-indigo-500" /> 指令執行紀錄
+                      </h4>
+                      <span className="text-xs text-slate-500">({commandHistory.length} 筆)</span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        value={commandFilterAction}
+                        onChange={(e) => setCommandFilterAction(e.target.value)}
+                        className="border border-gray-300 rounded-lg px-2 py-1 text-xs focus:ring-indigo-500"
+                      >
+                        <option value="">全部指令</option>
+                        {commandActions.map((act) => (
+                          <option key={act} value={act}>{act}</option>
+                        ))}
+                      </select>
+
+                      <label className="inline-flex items-center gap-1 text-xs text-gray-600 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={excludeInputCommands}
+                          onChange={(e) => setExcludeInputCommands(e.target.checked)}
+                          className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
+                        />
+                        隱藏遠端觸控/按鍵
+                      </label>
+
+                      <button
+                        type="button"
+                        onClick={() => fetchCommandHistory(selectedDevice.android_id)}
+                        disabled={loadingCommandHistory}
+                        className="inline-flex items-center gap-1 text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 px-2.5 py-1 rounded-lg border border-slate-300 transition disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${loadingCommandHistory ? 'animate-spin' : ''}`} />
+                        重新整理
+                      </button>
+                    </div>
+                  </div>
+
+                  {pendingCommands.length > 0 && (
+                    <div className="mb-3 bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900">
+                      <div className="font-semibold mb-1">
+                        待補派 / 等待裝置 ACK 佇列 ({pendingCommands.length} 筆)
+                      </div>
+                      <div className="space-y-1">
+                        {pendingCommands.map((p) => (
+                          <div key={p.id} className="flex flex-wrap items-center justify-between gap-2 bg-white/70 px-2 py-1 rounded border border-amber-200/80">
+                            <span className="font-mono font-medium">
+                              {p.action}{p.target_app ? ` · ${p.target_app}` : ''}
+                            </span>
+                            <span className="text-[11px] text-amber-700 font-mono">
+                              {p.task_id} · {p.created_at ? new Date(p.created_at).toLocaleString('zh-HK', { hour12: false }) : ''}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {loadingCommandHistory && commandHistory.length === 0 ? (
+                    <p className="text-gray-500 text-sm">載入指令紀錄中...</p>
+                  ) : commandHistory.length === 0 ? (
+                    <div className="text-center py-8 text-gray-400 border-2 border-dashed rounded-2xl text-sm">
+                      尚無指令執行紀錄
+                    </div>
+                  ) : (
+                    <div className="space-y-2 max-h-[55vh] overflow-y-auto pr-1">
+                      {commandHistory.map((item) => {
+                        const rd = item.result_data && typeof item.result_data === 'object' ? item.result_data : null;
+                        const targetApp = rd?.target_app || rd?.command_payload?.target_app;
+                        const summary = rd?.msg || rd?.message || rd?.reason;
+                        const isExpanded = expandedCommandId === item.id;
+                        return (
+                          <div key={item.id} className="border border-slate-200 rounded-xl bg-slate-50/70">
+                            <button
+                              type="button"
+                              onClick={() => setExpandedCommandId(isExpanded ? null : item.id)}
+                              className="w-full text-left px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 hover:bg-slate-100/70 transition rounded-xl"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className={`text-[11px] px-2 py-0.5 rounded-full border font-medium ${getCommandStatusBadgeClass(item.status)}`}>
+                                    {item.status || 'unknown'}
+                                  </span>
+                                  <span className="font-mono text-xs font-bold text-gray-800">{item.action}</span>
+                                  {targetApp && (
+                                    <span className="text-[11px] text-slate-600 font-mono truncate">{targetApp}</span>
+                                  )}
+                                </div>
+                                {summary && (
+                                  <div className="text-xs text-gray-600 mt-0.5 truncate">{summary}</div>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-gray-500 font-mono shrink-0 sm:text-right">
+                                <div>{item.created_at ? new Date(item.created_at).toLocaleString('zh-HK', { hour12: false }) : ''}</div>
+                                <div className="text-[10px] text-gray-400">{item.task_id}</div>
+                              </div>
+                            </button>
+                            {isExpanded && (
+                              <div className="px-3 pb-2.5 pt-1 border-t border-slate-200">
+                                <pre className="bg-slate-900 text-slate-100 text-[11px] p-2.5 rounded-lg overflow-x-auto whitespace-pre-wrap break-all">
+{JSON.stringify(item.result_data, null, 2)}
+                                </pre>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* ===== TAB 4: 定位軌跡 ===== */}
+              {activeDeviceTab === 'location' && (
+                <div className="bg-white p-5 rounded-2xl shadow-sm border border-slate-200">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4 border-b border-slate-100 pb-3">
+                    <h4 className="font-bold text-slate-800 flex items-center gap-2">
+                      <History className="w-5 h-5 text-indigo-500" /> 歷史座標軌跡
+                    </h4>
+                    <div className="flex items-center gap-2">
+                      <DatePicker
+                        ref={datePickerRef}
+                        selected={selectedDate}
+                        onChange={(date) => setSelectedDate(date || null)}
+                        dateFormat="yyyy-MM-dd"
+                        placeholderText="依日期查詢軌跡"
+                        className="rounded-xl border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs text-slate-700 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
+                        shouldCloseOnSelect={true}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            const parsedDate = new Date(e.target.value);
+                            if (!isNaN(parsedDate.getTime())) {
+                              setSelectedDate(parsedDate);
+                            }
+                            if (datePickerRef.current) datePickerRef.current.setOpen(false);
+                            e.target.blur();
+                          }
+                        }}
+                      />
+                      {selectedDate && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedDate(null)}
+                          className="text-xs px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600"
+                        >
+                          顯示最新
+                        </button>
+                      )}
+                    </div>
+                  </div>
 
                   {loadingDetails ? (
                     <p className="text-gray-500 text-sm">讀取中...</p>
+                  ) : selectedDate && filteredHistory.length === 0 ? (
+                    <div className="flex h-72 flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50 text-slate-500">
+                      <p className="text-sm font-medium">該日期尚無 GPS 軌跡</p>
+                      <p className="mt-1 text-xs">請選擇其他有資料的日期，或點擊「顯示最新」。</p>
+                    </div>
                   ) : (
-                    <div className="mb-6">
+                    <div className="rounded-2xl overflow-hidden border border-slate-200 h-[520px]">
                       <LocationMap locationHistory={filteredHistory} selectedDate={selectedDate} />
                     </div>
                   )}
                 </div>
+              )}
 
-              </div>
-
-              {/* ===== 螢幕遠端控制區塊 ===== */}
-              <div className="bg-gradient-to-br from-purple-50 to-indigo-50 p-5 rounded-lg shadow-sm border-2 border-purple-200">
-                <div className="flex items-center justify-between mb-3">
-                  <h4 className="font-bold text-gray-800 flex items-center">
-                    <svg className="w-5 h-5 mr-2 text-purple-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
-                    </svg>
-                    螢幕遠端控制
-                  </h4>
-                  {!isOnline && (
-                    <span className="text-xs text-red-500 font-bold bg-red-50 px-2 py-1 rounded">
-                      設備離線中
-                    </span>
-                  )}
-                </div>
-                
-                <p className="text-sm text-gray-600 mb-4">
-                  即時查看並控制設備螢幕，支援觸控、按鍵輸入、文字輸入等操作
-                </p>
-                
-                <button 
-                  disabled={!isOnline}
-                  onClick={() => setShowScreenControl(true)}
-                  className={`w-full bg-gradient-to-r from-purple-600 to-indigo-600 text-white px-4 py-3 rounded-lg font-semibold flex items-center justify-center transition-all ${
-                    isOnline 
-                      ? 'hover:from-purple-700 hover:to-indigo-700 hover:shadow-lg' 
-                      : 'opacity-50 cursor-not-allowed'
-                  }`}
-                >
-                  <svg className="w-5 h-5 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
-                  </svg>
-                  {isOnline ? '啟動螢幕控制' : '設備離線中'}
-                </button>
-              </div>
-
-              <div className="bg-white p-5 rounded-lg shadow-sm border border-gray-200">
-                <h4 className="font-bold text-gray-800 mb-4 border-b pb-2">已安裝的企業應用程式</h4>
-                {loadingDetails ? <p className="text-gray-500 text-sm">同步中...</p> : (
-                  <div className="space-y-3">
-                    {installedApps.length > 0 ? installedApps.map(app => (
-                      <div key={app.app_id} className="flex flex-col p-3 bg-gray-50 rounded border">
-                        
-                        <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
-                          <div>
-                            <div className="font-bold text-gray-800">{app.name}</div>
-                            <div className="text-xs text-gray-500">{app.app_id}</div>
-                          </div>
-                          <div className="self-start sm:self-auto">
-                            <span className="bg-green-100 text-green-800 text-xs px-2 py-1 rounded font-mono border border-green-200">
-                              v{app.current_version_code || app.version_code}
-                            </span>
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2 mt-3 pt-3 border-t border-gray-200">
-                          <button
-                            onClick={() => handleManageConfig(app.app_id)}
-                            className="text-xs bg-indigo-100 text-indigo-700 hover:bg-indigo-200 px-3 py-1.5 rounded font-medium transition flex items-center"
-                          >
-                            ⚙️ Config
-                          </button>
-
-                          {app.app_id !== 'com.kowloondairy.mdmapp' && (
-                            <button
-                              onClick={() => handleRemoteCommand('AC_app_uninstall', { target_app: app.app_id })}
-                              className="text-xs bg-red-100 text-red-700 hover:bg-red-200 px-3 py-1.5 rounded font-medium transition flex items-center"
-                              title="遠端卸載此 App"
-                            >
-                              🗑️ 卸載
-                            </button>
-                          )}
-                        </div>
-
-                        {/* Config JSON 編輯區塊 */}
-                        {editingConfigAppId === app.app_id && (
-                          <div className="mt-3 border-t pt-3 border-gray-200">
-                            <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-2 gap-2">
-                              <div className="flex flex-col gap-0.5">
-                                <span className="text-xs font-semibold text-gray-600">編輯 Config (JSON格式):</span>
-                                <span className="text-[11px] text-slate-500">
-                                  最後同步：{currentConfigUpdatedAt
-                                    ? new Date(currentConfigUpdatedAt).toLocaleString('zh-HK', { hour12: false })
-                                    : '尚未同步'}
-                                </span>
-                              </div>
-                              <div className="flex gap-2 w-full sm:w-auto">
-                                <button
-                                  onClick={() => { setEditingConfigAppId(null); setCurrentConfigUpdatedAt(null); setPendingUpdatedAt(null); }}
-                                  className="flex-1 sm:flex-none text-xs px-3 py-1.5 border rounded hover:bg-gray-100"
-                                >
-                                  取消
-                                </button>
-                                <button
-                                  onClick={handleSaveAndPushConfig}
-                                  className="flex-1 sm:flex-none text-xs bg-indigo-600 text-white px-3 py-1.5 rounded hover:bg-indigo-700"
-                                >
-                                  儲存並推播
-                                </button>
-                              </div>
-                            </div>
-
-                            {pendingUpdatedAt && pendingUpdatedAt !== currentConfigUpdatedAt && (
-                              <div className="mb-2 flex items-center justify-between gap-2 bg-amber-50 border border-amber-200 text-amber-800 text-xs rounded p-2">
-                                <span>
-                                  設備已於 {new Date(pendingUpdatedAt).toLocaleString('zh-HK', { hour12: false })} 回推新設定，textarea 內的內容可能已過時。
-                                </span>
-                                <button
-                                  onClick={reloadCurrentConfig}
-                                  className="shrink-0 px-2 py-1 bg-amber-600 text-white rounded hover:bg-amber-700"
-                                >
-                                  重新載入
-                                </button>
-                              </div>
-                            )}
-
-                            {/* MDMApp 專用：Pro / Dev Domain 快捷鈕 */}
-                            {app.app_id === MDM_APP_ID && (() => {
-                              const active = currentDomainPreset();
-                              const base = "text-xs px-3 py-1 rounded-full border transition";
-                              const activeCls = "bg-indigo-600 text-white border-indigo-600";
-                              const idleCls = "bg-white text-slate-700 border-slate-300 hover:bg-slate-50";
-                              return (
-                                <div className="flex flex-wrap items-center gap-2 mb-2">
-                                  <span className="text-xs text-slate-500">環境：</span>
-                                  <button
-                                    type="button"
-                                    onClick={() => applyDomainPreset('pro')}
-                                    className={`${base} ${active === 'pro' ? activeCls : idleCls}`}
-                                    title={`${DOMAIN_PRESETS.pro.api_domain} / ${DOMAIN_PRESETS.pro.ws_domain}`}
-                                  >
-                                    Pro（正式）
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => applyDomainPreset('dev')}
-                                    className={`${base} ${active === 'dev' ? activeCls : idleCls}`}
-                                    title={`${DOMAIN_PRESETS.dev.api_domain} / ${DOMAIN_PRESETS.dev.ws_domain}`}
-                                  >
-                                    Dev（開發）
-                                  </button>
-                                  {active === null && (
-                                    <span className="text-[11px] text-amber-600 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
-                                      自訂 Domain
-                                    </span>
-                                  )}
-                                </div>
-                              );
-                            })()}
-                            <textarea
-                              className="w-full h-32 bg-gray-800 text-green-400 font-mono text-xs p-2 rounded focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                              value={currentConfigText}
-                              onChange={(e) => setCurrentConfigText(e.target.value)}
-                            />
-                          </div>
-                        )}
-                      </div>
-                    )) : (
-                      <div className="text-center py-8 text-gray-400 border-2 border-dashed rounded-lg">
-                        此設備尚未安裝任何被控端 App
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              {/* ===== 指令執行紀錄區塊 ===== */}
-              <div className="bg-white p-5 rounded-lg shadow-sm border border-gray-200">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4 border-b pb-2">
-                  <div className="flex items-center gap-2">
-                    <h4 className="font-bold text-gray-800 flex items-center">
-                      <Clock className="w-5 h-5 mr-2 text-indigo-500" /> 指令執行紀錄
-                    </h4>
-                    <span className="text-xs text-slate-500">({commandHistory.length} 筆)</span>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <select
-                      value={commandFilterAction}
-                      onChange={(e) => setCommandFilterAction(e.target.value)}
-                      className="border border-gray-300 rounded px-2 py-1 text-xs focus:ring-indigo-500"
-                    >
-                      <option value="">全部指令</option>
-                      {commandActions.map((act) => (
-                        <option key={act} value={act}>{act}</option>
-                      ))}
-                    </select>
-
-                    <label className="inline-flex items-center gap-1 text-xs text-gray-600 cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        checked={excludeInputCommands}
-                        onChange={(e) => setExcludeInputCommands(e.target.checked)}
-                        className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
-                      />
-                      隱藏遠端觸控/按鍵
-                    </label>
-
-                    <button
-                      type="button"
-                      onClick={() => fetchCommandHistory(selectedDevice.android_id)}
-                      disabled={loadingCommandHistory}
-                      className="inline-flex items-center gap-1 text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 px-2.5 py-1 rounded border border-slate-300 transition disabled:opacity-50"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${loadingCommandHistory ? 'animate-spin' : ''}`} />
-                      重新整理
-                    </button>
-                  </div>
-                </div>
-
-                {pendingCommands.length > 0 && (
-                  <div className="mb-3 bg-amber-50 border border-amber-200 rounded-md p-3 text-xs text-amber-900">
-                    <div className="font-semibold mb-1">
-                      待補派 / 等待裝置 ACK 佇列 ({pendingCommands.length} 筆)
-                    </div>
-                    <div className="space-y-1">
-                      {pendingCommands.map((p) => (
-                        <div key={p.id} className="flex flex-wrap items-center justify-between gap-2 bg-white/70 px-2 py-1 rounded border border-amber-200/80">
-                          <span className="font-mono font-medium">
-                            {p.action}{p.target_app ? ` · ${p.target_app}` : ''}
-                          </span>
-                          <span className="text-[11px] text-amber-700 font-mono">
-                            {p.task_id} · {p.created_at ? new Date(p.created_at).toLocaleString('zh-HK', { hour12: false }) : ''}
-                          </span>
-                        </div>
-                      ))}
+              {/* ===== 跨分頁共用的操作子彈窗 ===== */}
+              {showSwitchWifi && (
+                <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 px-4">
+                  <div className="bg-white rounded-2xl shadow-xl w-full max-w-sm p-6">
+                    <h4 className="font-bold text-gray-800 mb-1">轉 Wi-Fi</h4>
+                    <p className="text-xs text-gray-500 mb-4 break-all">
+                      設備：{selectedDevice.notes || selectedDevice.device_model} ({selectedDevice.android_id})<br />
+                      目前 Wi-Fi：{currentWifi || '未知'}
+                    </p>
+                    <label className="block text-sm text-gray-700 mb-1" htmlFor="switch-wifi-name">Wi-Fi 名稱</label>
+                    <input
+                      id="switch-wifi-name"
+                      type="text"
+                      autoComplete="off"
+                      autoFocus
+                      value={wifiName}
+                      onChange={(e) => setWifiName(e.target.value)}
+                      className="w-full border border-gray-300 rounded-lg p-2 text-sm focus:ring-sky-500"
+                    />
+                    {wifiName !== '' && !wifiNameOk && <p className="text-xs text-red-600 mt-1">名稱太長（中文字每個算 3 個字元，上限 32）</p>}
+                    {wifiName !== '' && wifiName === currentWifi && <p className="text-xs text-red-600 mt-1">設備已經連著這個 Wi-Fi</p>}
+                    <label className="block text-sm text-gray-700 mb-1 mt-3" htmlFor="switch-wifi-password">Wi-Fi 密碼</label>
+                    <input
+                      id="switch-wifi-password"
+                      type="text"
+                      autoComplete="off"
+                      maxLength={63}
+                      value={wifiPassword}
+                      onChange={(e) => setWifiPassword(e.target.value)}
+                      className="w-full border border-gray-300 rounded-lg p-2 text-sm font-mono focus:ring-sky-500"
+                    />
+                    {!wifiPasswordOk && <p className="text-xs text-red-600 mt-1">密碼要 8 到 63 個半形字元</p>}
+                    <p className="text-xs text-gray-500 mt-2">
+                      密碼可以留空：沒有密碼的 Wi-Fi，或設備已經儲存過的 Wi-Fi。<br />
+                      在新 Wi-Fi 上連不到後台，設備約 90 秒後會自動轉回原本的 Wi-Fi。系統不會保存這組密碼。
+                    </p>
+                    <div className="mt-5 flex justify-end gap-2">
+                      <button onClick={closeSwitchWifi} className="px-4 py-2 rounded-lg text-sm border border-gray-300 text-gray-700 hover:bg-gray-50">取消</button>
+                      <button
+                        disabled={!wifiNameOk || !wifiPasswordOk || wifiName === currentWifi}
+                        onClick={handleSwitchWifi}
+                        className="px-4 py-2 rounded-lg text-sm font-medium bg-sky-600 text-white hover:bg-sky-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        轉 Wi-Fi
+                      </button>
                     </div>
                   </div>
-                )}
+                </div>
+              )}
 
-                {loadingCommandHistory && commandHistory.length === 0 ? (
-                  <p className="text-gray-500 text-sm">載入指令紀錄中...</p>
-                ) : commandHistory.length === 0 ? (
-                  <div className="text-center py-6 text-gray-400 border-2 border-dashed rounded-lg text-sm">
-                    尚無指令執行紀錄
+              {showResetPassword && (
+                <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 px-4">
+                  <div className="bg-white rounded-2xl shadow-xl w-full max-w-sm p-6">
+                    <h4 className="font-bold text-gray-800 mb-1">重設鎖定畫面密碼</h4>
+                    <p className="text-xs text-gray-500 mb-4 break-all">
+                      設備：{selectedDevice.notes || selectedDevice.device_model} ({selectedDevice.android_id})
+                    </p>
+                    <label className="block text-sm text-gray-700 mb-1" htmlFor="new-lock-password">新密碼（4 到 8 位數字）</label>
+                    <input
+                      id="new-lock-password"
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="off"
+                      autoFocus
+                      maxLength={8}
+                      value={newLockPassword}
+                      onChange={(e) => setNewLockPassword(e.target.value.replace(/[^0-9]/g, ''))}
+                      className="w-full border border-gray-300 rounded-lg p-2 text-lg tracking-widest font-mono focus:ring-purple-500"
+                    />
+                    <p className="text-xs text-gray-500 mt-2">送出後設備會立即鎖定。系統不會保存這組密碼，請自行告知現場人員。</p>
+                    <div className="mt-5 flex justify-end gap-2">
+                      <button onClick={closeResetPassword} className="px-4 py-2 rounded-lg text-sm border border-gray-300 text-gray-700 hover:bg-gray-50">取消</button>
+                      <button
+                        disabled={!/^[0-9]{4,8}$/.test(newLockPassword)}
+                        onClick={handleResetLockScreenPassword}
+                        className="px-4 py-2 rounded-lg text-sm font-medium bg-purple-600 text-white hover:bg-purple-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        重設密碼
+                      </button>
+                    </div>
                   </div>
-                ) : (
-                  <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
-                    {commandHistory.map((item) => {
-                      const rd = item.result_data && typeof item.result_data === 'object' ? item.result_data : null;
-                      const targetApp = rd?.target_app || rd?.command_payload?.target_app;
-                      const summary = rd?.msg || rd?.message || rd?.reason;
-                      const isExpanded = expandedCommandId === item.id;
-                      return (
-                        <div key={item.id} className="border border-gray-200 rounded-md bg-gray-50/70">
+                </div>
+              )}
+
+              {showGetAppData && (() => {
+                const clientApps = installedApps.filter((a) => a.app_id !== MDM_APP_ID);
+                const baseQueries = getDataTarget === MDM_APP_ID
+                  ? MDM_SELF_QUERIES
+                  : CLIENT_DEFAULT_QUERIES.filter((q) => isSuperuser || !q.superuserOnly);
+                const knownValues = new Set(baseQueries.map((q) => q.value));
+                const probedExtra = (probedQueriesByApp[getDataTarget] || [])
+                  .filter((name) => !knownValues.has(name) && (isSuperuser || name !== 'sql_query'))
+                  .map((name) => ({ value: name, label: `${name}（已探測）`, hasArg: true, argPlaceholder: '選填 query_arg' }));
+                const customIdx = baseQueries.findIndex((q) => q.value === '__custom__');
+                const queries = customIdx >= 0
+                  ? [...baseQueries.slice(0, customIdx), ...probedExtra, baseQueries[customIdx]]
+                  : [...baseQueries, ...probedExtra];
+                const activeQuery = queries.find((q) => q.value === getDataQuery) || queries[0];
+                const isSqlMode = activeQuery?.isSql;
+                const isCustomMode = activeQuery?.isCustom;
+                const sqlData = getDataResult?.dataRow?.result_data;
+                const hasSqlTable = sqlData && Array.isArray(sqlData.columns) && Array.isArray(sqlData.rows);
+
+                return (
+                  <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 px-4">
+                    <div className="bg-white rounded-2xl shadow-xl w-full max-w-3xl p-6 max-h-[90vh] overflow-y-auto">
+                      <h4 className="font-bold text-gray-800 mb-1">查詢 App 資料 (get_app_data)</h4>
+                      <p className="text-xs text-gray-500 mb-4 break-all">
+                        設備：{selectedDevice.notes || selectedDevice.device_model} ({selectedDevice.android_id})
+                      </p>
+
+                      <label className="block text-sm text-gray-700 mb-1">目標 App（依設備已安裝程式）</label>
+                      <div className="flex gap-2">
+                        <select
+                          value={getDataTarget}
+                          onChange={(e) => {
+                            const next = e.target.value;
+                            setGetDataTarget(next);
+                            const nextList = next === MDM_APP_ID
+                              ? MDM_SELF_QUERIES
+                              : CLIENT_DEFAULT_QUERIES.filter((q) => isSuperuser || !q.superuserOnly);
+                            setGetDataQuery(nextList[0]?.value || '');
+                            setGetDataArg('');
+                            setCustomQueryName('');
+                            setGetDataResult(null);
+                            setGetDataError(null);
+                          }}
+                          disabled={getDataBusy || probingQueries}
+                          className="flex-1 border border-gray-300 rounded-lg p-2 text-sm focus:ring-teal-500"
+                        >
+                          <option value={MDM_APP_ID}>MDMApp 自己 ({MDM_APP_ID})</option>
+                          {clientApps.map((app) => (
+                            <option key={app.app_id} value={app.app_id}>
+                              {app.name} ({app.app_id})
+                            </option>
+                          ))}
+                        </select>
+
+                        {getDataTarget !== MDM_APP_ID && (
                           <button
                             type="button"
-                            onClick={() => setExpandedCommandId(isExpanded ? null : item.id)}
-                            className="w-full text-left px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 hover:bg-gray-100/70 transition"
+                            onClick={() => probeAppQueries(getDataTarget)}
+                            disabled={getDataBusy || probingQueries}
+                            className="shrink-0 px-3 py-2 text-xs rounded-lg border border-teal-600 text-teal-700 hover:bg-teal-50 disabled:opacity-50"
+                            title="呼叫 list_queries 取得該 App 註冊的所有查詢名稱"
                           >
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className={`text-[11px] px-2 py-0.5 rounded-full border font-medium ${getCommandStatusBadgeClass(item.status)}`}>
-                                  {item.status || 'unknown'}
-                                </span>
-                                <span className="font-mono text-xs font-bold text-gray-800">{item.action}</span>
-                                {targetApp && (
-                                  <span className="text-[11px] text-slate-600 font-mono truncate">{targetApp}</span>
-                                )}
-                              </div>
-                              {summary && (
-                                <div className="text-xs text-gray-600 mt-0.5 truncate">{summary}</div>
-                              )}
-                            </div>
-                            <div className="text-[11px] text-gray-500 font-mono shrink-0 sm:text-right">
-                              <div>{item.created_at ? new Date(item.created_at).toLocaleString('zh-HK', { hour12: false }) : ''}</div>
-                              <div className="text-[10px] text-gray-400">{item.task_id}</div>
-                            </div>
+                            {probingQueries ? '探測中…' : '探測可用查詢'}
                           </button>
-                          {isExpanded && (
-                            <div className="px-3 pb-2.5 pt-1 border-t border-gray-200">
-                              <pre className="bg-slate-900 text-slate-100 text-[11px] p-2.5 rounded overflow-x-auto whitespace-pre-wrap break-all">
-{JSON.stringify(item.result_data, null, 2)}
-                              </pre>
+                        )}
+                      </div>
+
+                      <label className="block text-sm text-gray-700 mb-1 mt-3">查詢類型</label>
+                      <select
+                        value={getDataQuery}
+                        onChange={(e) => {
+                          setGetDataQuery(e.target.value);
+                          setGetDataArg('');
+                          setCustomQueryName('');
+                          setGetDataResult(null);
+                          setGetDataError(null);
+                        }}
+                        disabled={getDataBusy}
+                        className="w-full border border-gray-300 rounded-lg p-2 text-sm focus:ring-teal-500"
+                      >
+                        {queries.map((q) => (
+                          <option key={q.value} value={q.value}>{q.label}</option>
+                        ))}
+                      </select>
+
+                      {isCustomMode && (
+                        <>
+                          <label className="block text-sm text-gray-700 mb-1 mt-3">自訂查詢名稱 (query)</label>
+                          <input
+                            type="text"
+                            value={customQueryName}
+                            onChange={(e) => setCustomQueryName(e.target.value)}
+                            placeholder="例如: unsynced_entries / list_queries"
+                            disabled={getDataBusy}
+                            className="w-full border border-gray-300 rounded-lg p-2 text-sm font-mono focus:ring-teal-500"
+                          />
+                        </>
+                      )}
+
+                      {isSqlMode ? (
+                        <div className="mt-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                            <label className="text-sm text-gray-700">唯讀 SQL 查詢語句 (query_arg)</label>
+                            <span className="text-[11px] bg-amber-50 text-amber-800 border border-amber-200 px-2 py-0.5 rounded">
+                              僅 Superuser 可用 · 唯讀 SELECT / WITH / PRAGMA · 上限 200 筆 / 180 KB
+                            </span>
+                          </div>
+                          <textarea
+                            rows={4}
+                            value={getDataArg}
+                            onChange={(e) => setGetDataArg(e.target.value)}
+                            placeholder={activeQuery.argPlaceholder}
+                            disabled={getDataBusy}
+                            className="w-full border border-gray-300 rounded-lg p-2 text-xs font-mono bg-slate-50 focus:ring-teal-500"
+                          />
+                          <div className="flex flex-wrap gap-1.5 mt-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setGetDataArg("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+                              className="text-[11px] px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200"
+                            >
+                              所有資料表結構
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setGetDataArg('SELECT id, lineId, taskName, date, isSynced, oprId FROM time_entries ORDER BY id DESC LIMIT 20')}
+                              className="text-[11px] px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200"
+                            >
+                              最近 20 筆工時
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setGetDataArg('SELECT * FROM settings')}
+                              className="text-[11px] px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200"
+                            >
+                              Room settings 表
+                            </button>
+                          </div>
+                        </div>
+                      ) : activeQuery?.hasArg && (
+                        <>
+                          <label className="block text-sm text-gray-700 mb-1 mt-3">參數 (query_arg)</label>
+                          <input
+                            type="text"
+                            value={getDataArg}
+                            onChange={(e) => setGetDataArg(e.target.value)}
+                            placeholder={activeQuery.argPlaceholder || ''}
+                            disabled={getDataBusy}
+                            className="w-full border border-gray-300 rounded-lg p-2 text-sm font-mono focus:ring-teal-500"
+                          />
+                        </>
+                      )}
+
+                      <div className="mt-4 flex justify-end gap-2">
+                        <button
+                          onClick={closeGetAppData}
+                          disabled={getDataBusy}
+                          className="px-4 py-2 rounded-lg text-sm border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                        >
+                          關閉
+                        </button>
+                        <button
+                          onClick={handleGetAppData}
+                          disabled={getDataBusy || !getDataQuery}
+                          className="px-4 py-2 rounded-lg text-sm font-medium bg-teal-600 text-white hover:bg-teal-700 disabled:opacity-50"
+                        >
+                          {getDataBusy ? '查詢中…' : '送出'}
+                        </button>
+                      </div>
+
+                      {getDataError && (
+                        <div className="mt-4 bg-red-50 border border-red-200 text-red-700 text-xs p-3 rounded-lg">
+                          {getDataError}
+                        </div>
+                      )}
+                      {getDataResult && (
+                        <div className="mt-4 space-y-3">
+                          {getDataResult.statusRow && (
+                            <div className={`text-xs p-2 rounded-lg border ${
+                              getDataResult.statusRow.result_data?.status === 'completed'
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                : 'bg-red-50 border-red-200 text-red-700'
+                            }`}>
+                              status={getDataResult.statusRow.result_data?.status}
+                              {getDataResult.statusRow.result_data?.msg
+                                ? ` · ${getDataResult.statusRow.result_data.msg}` : ''}
                             </div>
                           )}
+                          {getDataResult.dataRow && (
+                            <div>
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-500 mb-1">
+                                <span>
+                                  action={getDataResult.dataRow.action} · task_id={getDataResult.dataRow.task_id} ·
+                                  created_at={getDataResult.dataRow.created_at}
+                                </span>
+                                {hasSqlTable && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowSqlRawJson((v) => !v)}
+                                    className="px-2 py-0.5 rounded border border-gray-300 bg-gray-50 text-gray-700 hover:bg-gray-100"
+                                  >
+                                    {showSqlRawJson ? '切換表格檢視' : '切換 JSON 檢視'}
+                                  </button>
+                                )}
+                              </div>
+
+                              {hasSqlTable && !showSqlRawJson ? (
+                                <div className="space-y-2">
+                                  <div className="flex flex-wrap items-center gap-2 text-xs text-gray-600">
+                                    <span>共 {sqlData.row_count ?? sqlData.rows.length} 筆</span>
+                                    {sqlData.truncated && (
+                                      <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200">
+                                        結果已截斷 ({sqlData.truncated_reason || 'limit'})
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="border border-gray-200 rounded-lg max-h-[40vh] overflow-auto">
+                                    <table className="min-w-full divide-y divide-gray-200 text-xs">
+                                      <thead className="bg-gray-100 sticky top-0">
+                                        <tr>
+                                          {sqlData.columns.map((col, idx) => (
+                                            <th key={idx} className="px-2.5 py-1.5 text-left font-mono font-semibold text-gray-700 whitespace-nowrap">
+                                              {col}
+                                            </th>
+                                          ))}
+                                        </tr>
+                                      </thead>
+                                      <tbody className="bg-white divide-y divide-gray-100 font-mono">
+                                        {sqlData.rows.length === 0 ? (
+                                          <tr>
+                                            <td colSpan={Math.max(sqlData.columns.length, 1)} className="px-3 py-4 text-center text-gray-400">
+                                              查無資料 (0 rows)
+                                            </td>
+                                          </tr>
+                                        ) : sqlData.rows.map((row, rIdx) => (
+                                          <tr key={rIdx} className="hover:bg-slate-50">
+                                            {sqlData.columns.map((_, cIdx) => {
+                                              const cell = row[cIdx];
+                                              const text = cell === null || cell === undefined
+                                                ? 'NULL'
+                                                : typeof cell === 'object' ? JSON.stringify(cell) : String(cell);
+                                              return (
+                                                <td key={cIdx} className="px-2.5 py-1.5 text-gray-800 whitespace-pre-wrap break-all max-w-xs">
+                                                  {cell === null || cell === undefined ? <span className="text-gray-400 italic">NULL</span> : text}
+                                                </td>
+                                              );
+                                            })}
+                                          </tr>
+                                        ))}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                </div>
+                              ) : (
+                                <pre className="bg-slate-900 text-slate-100 text-xs p-3 rounded-lg max-h-[40vh] overflow-auto whitespace-pre-wrap break-all">
+{JSON.stringify(getDataResult.dataRow.result_data, null, 2)}
+                                </pre>
+                              )}
+                            </div>
+                          )}
+                          {!getDataResult.dataRow && getDataResult.statusRow?.result_data?.status === 'failed' && (
+                            <p className="text-xs text-gray-500">沒有收到資料 row。可能是指令失敗、或 target_app 未安裝/未回應。</p>
+                          )}
                         </div>
-                      );
-                    })}
+                      )}
+                      <p className="text-xs text-gray-500 mt-3">
+                        說明：MDMApp 自己的查詢會直接讀 Room DB。其他整合 <code>mdm-client</code> 的 App 會由 MDMApp 轉發 broadcast 查詢並回送到後端 <code>device_command_results</code>。上限等待 20 秒。
+                      </p>
+                    </div>
                   </div>
-                )}
-              </div>
+                );
+              })()}
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* ===================== 螢幕遠端控制子視窗 ===================== */}
       {/* 🔥 修正：移出 installedApps.map() 迴圈，整個頁面只會 mount 一個 RemoteScreen 實例 */}

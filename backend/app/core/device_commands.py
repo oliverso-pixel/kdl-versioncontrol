@@ -8,6 +8,9 @@ from .lock_password_crypto import TooLongToSeal, seal_for_tablet
 
 RESET_PASSWORD_ACTION = "DC_reset_password"
 SWITCH_WIFI_ACTION = "DC_switch_wifi"
+GET_APP_DATA_ACTION = "get_app_data"
+SQL_QUERY_NAME = "sql_query"
+_READONLY_SQL_START = ("SELECT", "WITH", "PRAGMA")
 
 # Only a superuser may send these, and only through the command endpoint
 # (the other paths to a tablet skip the checks and the masked history).
@@ -42,9 +45,18 @@ def prepare_admin_command(command: dict, operator: dict, tablet: Optional[dict] 
     """
     action = command.get("action")
     to_device = dict(command)
+    is_sql_query = action == GET_APP_DATA_ACTION and command.get("query") == SQL_QUERY_NAME
 
-    if action in SUPERUSER_ONLY_ACTIONS and not operator.get("is_superuser"):
+    if (action in SUPERUSER_ONLY_ACTIONS or is_sql_query) and not operator.get("is_superuser"):
         raise CommandRejected(403, "Only a superuser can send this command")
+
+    if is_sql_query:
+        raw_sql = (command.get("query_arg") or "").strip()
+        if not raw_sql or len(raw_sql) > 2000:
+            raise CommandRejected(422, "SQL query must be 1 to 2000 characters")
+        first_token = raw_sql.split(None, 1)[0].upper()
+        if first_token not in _READONLY_SQL_START:
+            raise CommandRejected(422, "Only read-only SELECT, WITH, or PRAGMA statements are allowed")
 
     # The link is plain ws://: a password only ever travels sealed.
     # There is no fallback to plain text.
@@ -73,7 +85,7 @@ def prepare_admin_command(command: dict, operator: dict, tablet: Optional[dict] 
         key: (HIDDEN if key in SENSITIVE_KEYS else value)
         for key, value in command.items()
     }
-    if action in SUPERUSER_ONLY_ACTIONS:
+    if action in SUPERUSER_ONLY_ACTIONS or is_sql_query:
         for_history["requested_by"] = operator.get("sub")
     return to_device, for_history
 

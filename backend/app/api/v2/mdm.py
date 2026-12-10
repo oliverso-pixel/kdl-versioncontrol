@@ -1134,6 +1134,47 @@ async def send_admin_command(
         # 一次性號碼只用一次；裝置用完會換新的並在下一次 status_update 回報
         ws_manager.reset_nonce.pop(android_id, None)
 
+    if command.get("action") == "AC_app_install" and command.get("version_code") not in (None, ""):
+        try:
+            req_vc = int(command["version_code"])
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="Invalid version_code")
+
+        target_app_id = command.get("target_app")
+        branch_name = command.get("branch_name") or "stable"
+        app_obj = db.query(Application).filter(
+            Application.app_id == target_app_id,
+            Application.is_active == True,
+        ).first()
+        branch_obj = (
+            db.query(Branch).filter(
+                Branch.application_id == app_obj.id,
+                Branch.branch_name == branch_name,
+                Branch.is_active == True,
+            ).first()
+            if app_obj else None
+        )
+        ver_obj = (
+            db.query(Version).filter(
+                Version.application_id == app_obj.id,
+                Version.branch_id == branch_obj.id,
+                Version.version_code == req_vc,
+                Version.is_active == True,
+            ).first()
+            if branch_obj else None
+        )
+        if not ver_obj:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Version {req_vc} not found for {target_app_id}/{branch_name}",
+            )
+
+        command["version_code"] = ver_obj.version_code
+        command["download_url"] = ver_obj.apk_download_url
+        command["apk_hash"] = ver_obj.apk_file_hash or ""
+        history_command["version_code"] = ver_obj.version_code
+        history_command["version_name"] = ver_obj.version_name
+
     try:
         success = await ws_manager.send_command(android_id, command)
     except Exception as e:
