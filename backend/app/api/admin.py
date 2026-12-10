@@ -4,13 +4,15 @@ from sqlalchemy.orm import Session
 from sqlalchemy import and_, or_, text
 from typing import List, Optional
 import os
+import json
 import shutil
 from datetime import datetime, timedelta
 from ..database import get_db
 from ..models import Application, Branch, Version, Device, UpdateLog
+from ..models.department import Department
 from ..schemas.application import Application as ApplicationSchema, ApplicationCreate, ApplicationUpdate
 from ..schemas.branch import Branch as BranchSchema, BranchCreate, BranchUpdate
-from ..schemas.version import Version as VersionSchema, VersionCreate
+from ..schemas.version import Version as VersionSchema, VersionCreate, VersionUpdate
 from ..schemas.device import Device as DeviceSchema, DeviceCreate, DeviceUpdate, DeviceWithLogs
 from ..core.security import verify_token, calculate_file_hash
 from ..core.utils import (
@@ -227,25 +229,86 @@ async def update_branch(
     
     return branch
 
+def _invalidate_pending_install_commands(
+    db: Session,
+    app_id: str,
+    branch_name: Optional[str] = None,
+    version_codes: Optional[List[int]] = None,
+    download_urls: Optional[List[str]] = None,
+) -> int:
+    """作廢 device_pending_commands 中尚未送達、且符合指定版本或分支的 AC_app_install 指令。"""
+    if not app_id:
+        return 0
+    try:
+        rows = db.execute(text("""
+            SELECT id, payload
+            FROM device_pending_commands
+            WHERE action = 'AC_app_install'
+              AND target_app = :app_id
+              AND delivered_at IS NULL
+        """), {"app_id": app_id}).fetchall()
+
+        if not rows:
+            return 0
+
+        version_code_set = set(version_codes) if version_codes is not None else None
+        download_url_set = {u for u in (download_urls or []) if u}
+        matched_ids = []
+
+        for row in rows:
+            try:
+                payload = json.loads(row.payload) if row.payload else {}
+            except Exception:
+                continue
+
+            matched = False
+            p_url = payload.get("download_url")
+            p_vc = payload.get("version_code")
+            p_branch = payload.get("branch_name")
+
+            if download_url_set and p_url in download_url_set:
+                matched = True
+            elif version_code_set is not None:
+                if p_vc in version_code_set and (
+                    not branch_name or not p_branch or p_branch == branch_name
+                ):
+                    matched = True
+            elif branch_name and p_branch == branch_name:
+                matched = True
+
+            if matched:
+                matched_ids.append(row.id)
+
+        for cmd_id in matched_ids:
+            db.execute(text("""
+                UPDATE device_pending_commands
+                SET delivered_at = NOW()
+                WHERE id = :id
+            """), {"id": cmd_id})
+
+        if matched_ids:
+            db.commit()
+            logger.info(
+                f"🗑️ [待發指令作廢] {app_id} (branch={branch_name}, versions={version_codes}): "
+                f"作廢 {len(matched_ids)} 筆未送達 AC_app_install"
+            )
+        return len(matched_ids)
+    except Exception as e:
+        db.rollback()
+        logger.error(f"作廢未送達安裝指令失敗: {e}")
+        return 0
+
+
 async def _cancel_scheduled_installs(
     db: Session,
     app_obj: Application,
     version_codes: List[int],
 ) -> None:
-    """Mark pending scheduled install commands as delivered and push cancel instructions."""
+    """Push cancel instructions for pending scheduled installs."""
     if not app_obj or not version_codes:
         return
     try:
         from .v2.mdm import queue_or_send_command
-
-        db.execute(text("""
-            UPDATE device_pending_commands
-            SET delivered_at = NOW()
-            WHERE action = 'AC_app_install'
-              AND target_app = :app_id
-              AND delivered_at IS NULL
-        """), {"app_id": app_obj.app_id})
-        db.commit()
 
         device_rows = db.execute(text("""
             SELECT DISTINCT d.id AS device_id
@@ -270,6 +333,75 @@ async def _cancel_scheduled_installs(
         logger.error(f"取消定時發布通知失敗: {e}")
 
 
+async def _push_force_update_to_devices(
+    db: Session,
+    app: Application,
+    branch: Branch,
+    version: Version,
+) -> tuple[int, int]:
+    """對所有裝有此 App 且版本較舊的裝置派送 AC_app_install（線上直推、離線落佇列）。"""
+    force_pushed = 0
+    force_queued = 0
+    try:
+        from .v2.mdm import queue_or_send_command
+
+        target_rows = db.execute(text("""
+            SELECT d.id AS device_id, d.android_id, d.is_online, dia.current_version_code
+            FROM device_installed_apps dia
+            JOIN devices d ON d.id = dia.device_id
+            WHERE dia.application_id = :app_pk
+              AND (dia.branch_id = :branch_id OR dia.branch_id IS NULL)
+              AND (dia.current_version_code IS NULL OR dia.current_version_code < :new_vc)
+              AND d.is_active = 1
+        """), {
+            "app_pk": app.id,
+            "branch_id": branch.id,
+            "new_vc": version.version_code,
+        }).fetchall()
+
+        now_hkt = get_hkt_now()
+        scheduled_at_ms = hkt_naive_to_epoch_ms(version.scheduled_at)
+        expires_in_seconds = 7 * 24 * 3600
+        if scheduled_at_ms is not None:
+            delta_sec = int((scheduled_at_ms / 1000) - now_hkt.timestamp())
+            expires_in_seconds = max(expires_in_seconds, delta_sec + 7 * 24 * 3600)
+
+        logger.info(
+            f"🚀 [Force Update] {app.app_id} v{version.version_code} "
+            f"(scheduled_at={version.scheduled_at}) → {len(target_rows)} 台候選裝置"
+        )
+
+        for row in target_rows:
+            device = db.query(Device).filter(Device.id == row.device_id).first()
+            if not device:
+                continue
+            payload = {
+                "task_id": f"force_{int(now_hkt.timestamp()*1000)}_{device.id}",
+                "action": "AC_app_install",
+                "target_app": app.app_id,
+                "branch_name": branch.branch_name,
+                "version_code": version.version_code,
+                "download_url": version.apk_download_url,
+                "apk_hash": version.apk_file_hash or "",
+                "force_update": True,
+            }
+            if scheduled_at_ms is not None:
+                payload["scheduled_at_ms"] = scheduled_at_ms
+            ok = await queue_or_send_command(
+                db, device, payload, expires_in_seconds=expires_in_seconds
+            )
+            if ok:
+                force_pushed += 1
+            else:
+                force_queued += 1
+
+        logger.info(f"✅ [Force Update] 完成：即時推送 {force_pushed} 台、離線佇列 {force_queued} 台")
+    except Exception as e:
+        logger.error(f"[Force Update] 推播流程發生錯誤: {e}")
+
+    return force_pushed, force_queued
+
+
 @router.delete("/branches/{branch_id}")
 async def delete_branch(
     branch_id: int,
@@ -287,18 +419,19 @@ async def delete_branch(
             detail="Branch not found"
         )
     
-    if permanent:
-        app_obj = db.query(Application).filter(Application.id == branch.application_id).first()
-        branch_name = branch.branch_name
-        branch_versions = db.query(Version).filter(Version.branch_id == branch_id).all()
-        apk_paths = [v.apk_file_path for v in branch_versions if v.apk_file_path]
-        now_hkt = hkt_naive_now()
-        pending_scheduled_vcs = [
-            v.version_code
-            for v in branch_versions
-            if v.scheduled_at is not None and v.scheduled_at > now_hkt
-        ]
+    app_obj = db.query(Application).filter(Application.id == branch.application_id).first()
+    branch_name = branch.branch_name
+    branch_versions = db.query(Version).filter(Version.branch_id == branch_id).all()
+    apk_paths = [v.apk_file_path for v in branch_versions if v.apk_file_path]
+    apk_download_urls = [v.apk_download_url for v in branch_versions if v.apk_download_url]
+    now_hkt = hkt_naive_now()
+    pending_scheduled_vcs = [
+        v.version_code
+        for v in branch_versions
+        if v.scheduled_at is not None and v.scheduled_at > now_hkt
+    ]
 
+    if permanent:
         # 解除 device_installed_apps.branch_id 關聯，避免外鍵衝突或殘留失效 ID
         db.execute(
             text("UPDATE device_installed_apps SET branch_id = NULL WHERE branch_id = :b_id"),
@@ -328,23 +461,51 @@ async def delete_branch(
                 except OSError:
                     pass
 
+        invalidated_pending = 0
+        if app_obj:
+            invalidated_pending = _invalidate_pending_install_commands(
+                db,
+                app_obj.app_id,
+                branch_name=branch_name,
+                version_codes=None,
+                download_urls=apk_download_urls,
+            )
+
         if pending_scheduled_vcs and app_obj:
             await _cancel_scheduled_installs(db, app_obj, pending_scheduled_vcs)
 
         logger.info(
             f"Permanently deleted branch: {branch_name} "
-            f"(versions={len(branch_versions)}, files={deleted_files_count})"
+            f"(versions={len(branch_versions)}, files={deleted_files_count}, "
+            f"invalidated_pending={invalidated_pending})"
         )
         return {
             "message": "Branch permanently deleted",
             "deleted_versions": len(branch_versions),
             "deleted_files": deleted_files_count,
+            "invalidated_pending_commands": invalidated_pending,
         }
     else:
         branch.is_active = False
         db.commit()
-        logger.info(f"Soft deleted branch: {branch.branch_name}")
-        return {"message": "Branch deactivated"}
+
+        invalidated_pending = 0
+        if app_obj:
+            invalidated_pending = _invalidate_pending_install_commands(
+                db,
+                app_obj.app_id,
+                branch_name=branch_name,
+                version_codes=None,
+                download_urls=apk_download_urls,
+            )
+        if pending_scheduled_vcs and app_obj:
+            await _cancel_scheduled_installs(db, app_obj, pending_scheduled_vcs)
+
+        logger.info(f"Soft deleted branch: {branch_name}")
+        return {
+            "message": "Branch deactivated",
+            "invalidated_pending_commands": invalidated_pending,
+        }
 
 # Version Management
 @router.post("/upload-apk")
@@ -460,57 +621,7 @@ async def upload_apk(
     force_pushed = 0
     force_queued = 0
     if force_update:
-        try:
-            from sqlalchemy import text as _sql_text
-            from .v2.mdm import queue_or_send_command
-            from ..core.utils import get_hkt_now as _now
-
-            # 找出此 App 現役安裝、同分支（或未指定分支）、且版本 < 新版的裝置
-            target_rows = db.execute(_sql_text("""
-                SELECT d.id AS device_id, d.android_id, d.is_online, dia.current_version_code
-                FROM device_installed_apps dia
-                JOIN devices d ON d.id = dia.device_id
-                WHERE dia.application_id = :app_pk
-                  AND (dia.branch_id = :branch_id OR dia.branch_id IS NULL)
-                  AND (dia.current_version_code IS NULL OR dia.current_version_code < :new_vc)
-                  AND d.is_active = 1
-            """), {"app_pk": application_id, "branch_id": branch_id, "new_vc": version_code}).fetchall()
-
-            scheduled_at_ms = hkt_naive_to_epoch_ms(version.scheduled_at)
-            expires_in_seconds = 7 * 24 * 3600
-            if scheduled_at_ms is not None:
-                delta_sec = int((scheduled_at_ms / 1000) - _now().timestamp())
-                expires_in_seconds = max(expires_in_seconds, delta_sec + 7 * 24 * 3600)
-
-            logger.info(f"🚀 [Force Update] {app.app_id} v{version_code} (scheduled_at={version.scheduled_at}) → {len(target_rows)} 台候選裝置")
-
-            for row in target_rows:
-                device = db.query(Device).filter(Device.id == row.device_id).first()
-                if not device:
-                    continue
-                payload = {
-                    "task_id": f"force_{int(_now().timestamp()*1000)}_{device.id}",
-                    "action": "AC_app_install",
-                    "target_app": app.app_id,
-                    "branch_name": branch.branch_name,
-                    "version_code": version_code,
-                    "download_url": download_url,
-                    "apk_hash": file_hash,
-                    "force_update": True,
-                }
-                if scheduled_at_ms is not None:
-                    payload["scheduled_at_ms"] = scheduled_at_ms
-                ok = await queue_or_send_command(
-                    db, device, payload, expires_in_seconds=expires_in_seconds
-                )
-                if ok:
-                    force_pushed += 1
-                else:
-                    force_queued += 1
-
-            logger.info(f"✅ [Force Update] 完成：即時推送 {force_pushed} 台、離線佇列 {force_queued} 台")
-        except Exception as e:
-            logger.error(f"[Force Update] 推播流程發生錯誤: {e}")
+        force_pushed, force_queued = await _push_force_update_to_devices(db, app, branch, version)
 
     return {
         "message": "APK uploaded successfully",
@@ -542,6 +653,74 @@ async def list_versions(
     versions = query.order_by(Version.created_at.desc()).offset(skip).limit(limit).all()
     return versions
 
+@router.put("/versions/{version_id}")
+async def update_version(
+    version_id: int,
+    version_data: VersionUpdate,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(verify_token)
+):
+    """Update version metadata (such as force_update, min_supported_version, release_notes)."""
+    version = db.query(Version).filter(Version.id == version_id).first()
+    if not version:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Version not found"
+        )
+
+    prev_force_update = bool(version.force_update)
+
+    if version_data.force_update is not None:
+        version.force_update = version_data.force_update
+    if version_data.min_supported_version is not None:
+        version.min_supported_version = version_data.min_supported_version
+    if version_data.release_notes is not None:
+        version.release_notes = version_data.release_notes
+
+    db.commit()
+    db.refresh(version)
+
+    app_obj = db.query(Application).filter(Application.id == version.application_id).first()
+    branch_obj = db.query(Branch).filter(Branch.id == version.branch_id).first()
+
+    invalidated_pending = 0
+    force_pushed = 0
+    force_queued = 0
+
+    if prev_force_update and not version.force_update and app_obj:
+        invalidated_pending = _invalidate_pending_install_commands(
+            db,
+            app_obj.app_id,
+            branch_name=branch_obj.branch_name if branch_obj else None,
+            version_codes=[version.version_code],
+            download_urls=[version.apk_download_url] if version.apk_download_url else [],
+        )
+    elif version.force_update and version_data.push_to_devices and app_obj and branch_obj and version.is_active:
+        latest_in_branch = db.query(Version).filter(
+            and_(
+                Version.application_id == app_obj.id,
+                Version.branch_id == branch_obj.id,
+                Version.is_active == True,
+            )
+        ).order_by(Version.version_code.desc()).first()
+        if latest_in_branch and latest_in_branch.id == version.id:
+            force_pushed, force_queued = await _push_force_update_to_devices(
+                db, app_obj, branch_obj, version
+            )
+
+    logger.info(
+        f"Updated version {version.version_name} (id={version.id}, force_update={version.force_update}, "
+        f"invalidated_pending={invalidated_pending}, pushed={force_pushed}, queued={force_queued})"
+    )
+    return {
+        "message": "Version updated successfully",
+        "version": version,
+        "invalidated_pending_commands": invalidated_pending,
+        "force_update_pushed": force_pushed,
+        "force_update_queued": force_queued,
+    }
+
+
 @router.delete("/versions/{version_id}")
 async def delete_version(
     version_id: int,
@@ -563,9 +742,12 @@ async def delete_version(
         version.scheduled_at is not None and version.scheduled_at > hkt_naive_now()
     )
     app_obj = db.query(Application).filter(Application.id == version.application_id).first()
+    branch_obj = db.query(Branch).filter(Branch.id == version.branch_id).first()
+    branch_name = branch_obj.branch_name if branch_obj else None
     target_vc = version.version_code
     target_ver_name = version.version_name
     apk_file_path = version.apk_file_path
+    apk_download_url = version.apk_download_url
     deleted_file = False
 
     if permanent:
@@ -586,12 +768,23 @@ async def delete_version(
         db.commit()
         logger.info(f"Soft deleted version: {target_ver_name}")
 
+    invalidated_pending = 0
+    if app_obj:
+        invalidated_pending = _invalidate_pending_install_commands(
+            db,
+            app_obj.app_id,
+            branch_name=branch_name,
+            version_codes=[target_vc],
+            download_urls=[apk_download_url] if apk_download_url else [],
+        )
+
     if is_pending_scheduled and app_obj:
         await _cancel_scheduled_installs(db, app_obj, [target_vc])
 
     return {
         "message": "Version permanently deleted" if permanent else "Version deactivated",
         "deleted_file": deleted_file,
+        "invalidated_pending_commands": invalidated_pending,
     }
 
 @router.get("/devices/{device_id}")
@@ -846,7 +1039,20 @@ async def update_device(
         )
     
     update_data = device_data.dict(exclude_unset=True)
-    
+
+    # Handle department_code assignment / validation
+    if 'department_code' in update_data:
+        raw_dept = update_data['department_code']
+        normalized_dept = raw_dept.strip() if isinstance(raw_dept, str) and raw_dept.strip() else None
+        if normalized_dept is not None:
+            dept_exists = db.query(Department).filter(Department.dept_code == normalized_dept).first()
+            if not dept_exists:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Department not found"
+                )
+        update_data['department_code'] = normalized_dept
+
     # Handle additional_info
     if 'additional_info' in update_data and update_data['additional_info'] is not None:
         update_data['additional_info'] = json.dumps(update_data['additional_info'])

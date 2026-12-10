@@ -14,6 +14,7 @@ from ...core.redis_manager import redis_manager
 from ...core.geocoder import reverse_geocode_zh
 from ...core.device_commands import CommandRejected, SUPERUSER_ONLY_ACTIONS, prepare_admin_command
 from ...models import Device, Application, Branch, Version, SystemSetting, UpdateLog
+from ...models.department import Department
 import json
 import secrets
 import string
@@ -442,6 +443,8 @@ async def device_websocket(
                 satellites = message.get("satellites_used", message.get("Satellites"))
                 conn_status = message.get("connection_status", message.get("Connection_status", "online"))
                 location_source = message.get("location_source")
+                raw_wifi = message.get("wifi_ssid")
+                wifi_ssid = raw_wifi.strip() if isinstance(raw_wifi, str) and raw_wifi.strip() else None
 
                 # 一律由後端反查地址；Nominatim 失敗/未設定時才退回裝置回報的 address
                 # (此處尚未執行任何 SQL，5 秒反查預算不會佔住 DB 連線)
@@ -472,11 +475,12 @@ async def device_websocket(
 
                     device.last_check_time = get_hkt_now()
 
-                    if message.get("lat") and message.get("lng"):
+                    has_fix = message.get("lat") is not None and message.get("lng") is not None
+                    if has_fix or message.get("battery") is not None or wifi_ssid is not None:
                         db.execute(text("""
                             INSERT INTO device_location_history
-                            (device_id, latitude, longitude, battery_level, route, altitude, address, satellites, gps_time, connection_status)
-                            VALUES (:d_id, :lat, :lng, :bat, :route, :alt, :addr, :sat, :gps_time, :conn_status)
+                            (device_id, latitude, longitude, battery_level, route, altitude, address, satellites, gps_time, connection_status, wifi_ssid)
+                            VALUES (:d_id, :lat, :lng, :bat, :route, :alt, :addr, :sat, :gps_time, :conn_status, :wifi_ssid)
                         """), {
                             "d_id": device.id,
                             "lat": message.get("lat"),
@@ -487,7 +491,8 @@ async def device_websocket(
                             "addr": address,
                             "sat": satellites,
                             "gps_time": gps_time,
-                            "conn_status": conn_status
+                            "conn_status": conn_status,
+                            "wifi_ssid": wifi_ssid,
                         })
 
                     db.commit()
@@ -622,6 +627,9 @@ async def device_websocket(
                         else None
                     )
 
+                    raw_item_wifi = it.get("wifi_ssid")
+                    item_wifi = raw_item_wifi.strip() if isinstance(raw_item_wifi, str) and raw_item_wifi.strip() else None
+
                     parsed_items.append({
                         "gps_time": gt,
                         "boot_time": bt,
@@ -634,6 +642,7 @@ async def device_websocket(
                         "conn_status": it.get("connection_status", it.get("Connection_status", "online")),
                         "location_source": it.get("location_source"),
                         "client_address": it.get("address", it.get("Address")),
+                        "wifi_ssid": item_wifi,
                     })
 
                 # 伺服器端 coalescing：電量用「最新 GPStime」那筆；
@@ -677,18 +686,22 @@ async def device_websocket(
                             "bat": p["battery"],
                             "route": p["route"],
                             "alt": p["altitude"],
-                            "addr": (latest_address if p is latest else p["client_address"]),
+                            "addr": (latest_address if p is latest_fix else p["client_address"]),
                             "sat": p["satellites"],
                             "gps_time": p["gps_time"],
                             "conn_status": p["conn_status"],
+                            "wifi_ssid": p["wifi_ssid"],
                         }
-                        for p in parsed_items if p["lat"] and p["lng"]
+                        for p in parsed_items
+                        if (p["lat"] is not None and p["lng"] is not None)
+                        or p["battery"] is not None
+                        or p["wifi_ssid"] is not None
                     ]
                     if history_rows:
                         db.execute(text("""
                             INSERT INTO device_location_history
-                            (device_id, latitude, longitude, battery_level, route, altitude, address, satellites, gps_time, connection_status)
-                            VALUES (:d_id, :lat, :lng, :bat, :route, :alt, :addr, :sat, :gps_time, :conn_status)
+                            (device_id, latitude, longitude, battery_level, route, altitude, address, satellites, gps_time, connection_status, wifi_ssid)
+                            VALUES (:d_id, :lat, :lng, :bat, :route, :alt, :addr, :sat, :gps_time, :conn_status, :wifi_ssid)
                         """), history_rows)
 
                     db.commit()
@@ -712,27 +725,28 @@ async def device_websocket(
                         logger.error(f"解析休眠時間錯誤: {e}")
                         is_sleeping = False
 
+                    mssql_rows = [
+                        {
+                            "dev_id": device.android_id,
+                            "route": r["route"],
+                            "bat": r["bat"],
+                            "lat": r["lat"],
+                            "lng": r["lng"],
+                            "alt": r["alt"],
+                            "addr": r["addr"],
+                            "sat": r["sat"],
+                            "gps_time": r["gps_time"],
+                            "conn_status": r["conn_status"],
+                        }
+                        for r in history_rows if r["lat"] and r["lng"]
+                    ]
+
                     if settings.IS_DEV:
                         logger.debug(f"[dev] 跳過 MSSQL 寫入 (history batch) | {android_id}")
-                    elif not is_sleeping and history_rows:
+                    elif not is_sleeping and mssql_rows:
                         mssql_db = next(get_mssql_db())
                         if mssql_db:
                             try:
-                                mssql_rows = [
-                                    {
-                                        "dev_id": device.android_id,
-                                        "route": r["route"],
-                                        "bat": r["bat"],
-                                        "lat": r["lat"],
-                                        "lng": r["lng"],
-                                        "alt": r["alt"],
-                                        "addr": r["addr"],
-                                        "sat": r["sat"],
-                                        "gps_time": r["gps_time"],
-                                        "conn_status": r["conn_status"],
-                                    }
-                                    for r in history_rows
-                                ]
                                 mssql_db.execute(text("""
                                     INSERT INTO GPSLocationHistory
                                     (DeviceID, Route, Battery_level, Latitude, Longitude, Altitude, Address, Satellites, GPStime, Connection_status)
@@ -1647,9 +1661,12 @@ async def get_device_location_history(
     if target_date is not None:
         day_start = datetime.combine(target_date, time.min)
         query = text("""
-            SELECT latitude, longitude, battery_level, COALESCE(gps_time, created_at) AS point_time
+            SELECT latitude, longitude, battery_level, connection_status, wifi_ssid,
+                   COALESCE(gps_time, created_at) AS point_time
             FROM device_location_history
             WHERE device_id = :d_id
+              AND latitude IS NOT NULL
+              AND longitude IS NOT NULL
               AND COALESCE(gps_time, created_at) >= :day_start
               AND COALESCE(gps_time, created_at) < :day_end
             ORDER BY point_time ASC LIMIT 1000
@@ -1657,15 +1674,96 @@ async def get_device_location_history(
         params = {"d_id": device.id, "day_start": day_start, "day_end": day_start + timedelta(days=1)}
     else:
         query = text("""
-            SELECT latitude, longitude, battery_level, COALESCE(gps_time, created_at) AS point_time
+            SELECT latitude, longitude, battery_level, connection_status, wifi_ssid,
+                   COALESCE(gps_time, created_at) AS point_time
             FROM device_location_history
             WHERE device_id = :d_id
+              AND latitude IS NOT NULL
+              AND longitude IS NOT NULL
             ORDER BY created_at DESC LIMIT :limit
         """)
         params = {"d_id": device.id, "limit": limit}
 
     history = db.execute(query, params).fetchall()
-    return [{"lat": float(row.latitude), "lng": float(row.longitude), "battery": row.battery_level, "time": row.point_time} for row in history]
+    return [
+        {
+            "lat": float(row.latitude),
+            "lng": float(row.longitude),
+            "battery": row.battery_level,
+            "connection_status": row.connection_status,
+            "wifi_ssid": row.wifi_ssid,
+            "time": row.point_time,
+        }
+        for row in history
+    ]
+
+
+@router.get("/admin/devices/{android_id}/battery-history")
+async def get_device_battery_history(
+    android_id: str,
+    target_date: Optional[date] = Query(None, alias="date"),
+    hours: int = Query(24, ge=1, le=720),
+    limit: int = Query(600, ge=10, le=2000),
+    db: Session = Depends(get_db),
+    token: dict = Depends(verify_token)
+):
+    """[V2 Web Panel] 取得設備電量走勢資料（包含離線補送點與當時 Wi-Fi SSID）"""
+    device = db.query(Device).filter(Device.android_id == android_id).first()
+    if not device:
+        raise HTTPException(status_code=404, detail="Device not found")
+
+    if target_date is not None:
+        day_start = datetime.combine(target_date, time.min)
+        query = text("""
+            SELECT battery_level, connection_status, wifi_ssid, latitude, longitude,
+                   COALESCE(gps_time, created_at) AS point_time
+            FROM device_location_history
+            WHERE device_id = :d_id
+              AND battery_level IS NOT NULL
+              AND COALESCE(gps_time, created_at) >= :day_start
+              AND COALESCE(gps_time, created_at) < :day_end
+            ORDER BY point_time ASC
+            LIMIT :limit
+        """)
+        params = {
+            "d_id": device.id,
+            "day_start": day_start,
+            "day_end": day_start + timedelta(days=1),
+            "limit": limit,
+        }
+    else:
+        cutoff = hkt_naive_now() - timedelta(hours=hours)
+        query = text("""
+            SELECT battery_level, connection_status, wifi_ssid, latitude, longitude,
+                   COALESCE(gps_time, created_at) AS point_time
+            FROM device_location_history
+            WHERE device_id = :d_id
+              AND battery_level IS NOT NULL
+              AND COALESCE(gps_time, created_at) >= :cutoff
+            ORDER BY point_time ASC
+            LIMIT :limit
+        """)
+        params = {"d_id": device.id, "cutoff": cutoff, "limit": limit}
+
+    rows = db.execute(query, params).fetchall()
+    return {
+        "android_id": device.android_id,
+        "is_online": bool(device.is_online),
+        "battery_level": device.battery_level,
+        "current_wifi": ws_manager.current_wifi.get(device.android_id),
+        "points": [
+            {
+                "time": row.point_time.isoformat() if row.point_time else None,
+                "battery": int(row.battery_level),
+                "connection_status": row.connection_status or "online",
+                "wifi_ssid": row.wifi_ssid,
+                "has_location": bool(row.latitude is not None and row.longitude is not None),
+                "lat": float(row.latitude) if row.latitude is not None else None,
+                "lng": float(row.longitude) if row.longitude is not None else None,
+            }
+            for row in rows
+        ],
+    }
 
 @router.get("/admin/devices/{android_id}/mssql-location-history")
 async def get_mssql_location_history(
@@ -1718,8 +1816,10 @@ async def get_all_devices_v2(db: Session = Depends(get_db), token: dict = Depend
     """[V2 Web Panel] 取得所有裝置 (包含停用與離線)，供後台清單與篩選使用"""
     
     devices = db.query(Device).order_by(Device.last_check_time.desc()).all()
+    dept_map = {dept.dept_code: dept for dept in db.query(Department).all()}
     result = []
     for d in devices:
+        dept = dept_map.get(d.department_code) if d.department_code else None
         result.append({
             "id": d.id,
             "android_id": d.android_id,
@@ -1745,6 +1845,9 @@ async def get_all_devices_v2(db: Session = Depends(get_db), token: dict = Depend
             "current_wifi": ws_manager.current_wifi.get(d.android_id),
             "boot_time": d.boot_time.isoformat() if d.boot_time else None,
             "location_source": d.location_source,
+            "department_code": d.department_code,
+            "department_name_zh": dept.dept_name_zh if dept else None,
+            "department_name_en": dept.dept_name_en if dept else None,
             "notes": d.notes
         })
     return result

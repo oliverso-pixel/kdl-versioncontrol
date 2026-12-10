@@ -28,16 +28,58 @@ logger = logging.getLogger(__name__)
 # Create database tables
 Base.metadata.create_all(bind=engine)
 
-# Idempotently ensure versions.scheduled_at column exists on existing MySQL schemas
+# Idempotently ensure new schema columns/indexes exist on existing MySQL schemas
 try:
     with engine.connect() as conn:
-        col_row = conn.execute(text("SHOW COLUMNS FROM versions LIKE 'scheduled_at'")).first()
-        if not col_row:
+        if not conn.execute(text("SHOW COLUMNS FROM versions LIKE 'scheduled_at'")).first():
             conn.execute(text("ALTER TABLE versions ADD COLUMN scheduled_at DATETIME NULL"))
             conn.commit()
             logger.info("✅ Added column versions.scheduled_at")
+
+        if not conn.execute(text("SHOW COLUMNS FROM devices LIKE 'department_code'")).first():
+            conn.execute(text(
+                "ALTER TABLE devices ADD COLUMN department_code "
+                "VARCHAR(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL"
+            ))
+            conn.commit()
+            logger.info("✅ Added column devices.department_code")
+
+        if not conn.execute(text("SHOW INDEX FROM devices WHERE Key_name = 'idx_devices_department_code'")).first():
+            conn.execute(text("ALTER TABLE devices ADD INDEX idx_devices_department_code (department_code)"))
+            conn.commit()
+            logger.info("✅ Added index devices.idx_devices_department_code")
+
+        if not conn.execute(text("SHOW COLUMNS FROM device_location_history LIKE 'wifi_ssid'")).first():
+            conn.execute(text("ALTER TABLE device_location_history ADD COLUMN wifi_ssid VARCHAR(100) NULL"))
+            conn.commit()
+            logger.info("✅ Added column device_location_history.wifi_ssid")
+
+        null_check = conn.execute(text("""
+            SELECT COUNT(*) AS cnt
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME = 'device_location_history'
+              AND COLUMN_NAME IN ('latitude', 'longitude')
+              AND IS_NULLABLE = 'NO'
+        """)).scalar()
+        if null_check and int(null_check) > 0:
+            conn.execute(text(
+                "ALTER TABLE device_location_history "
+                "MODIFY COLUMN latitude DECIMAL(10,8) NULL, "
+                "MODIFY COLUMN longitude DECIMAL(11,8) NULL"
+            ))
+            conn.commit()
+            logger.info("✅ Made device_location_history.latitude/longitude nullable")
+
+        if not conn.execute(text("SHOW INDEX FROM device_location_history WHERE Key_name = 'idx_dlh_device_time'")).first():
+            conn.execute(text(
+                "ALTER TABLE device_location_history "
+                "ADD INDEX idx_dlh_device_time (device_id, gps_time, created_at)"
+            ))
+            conn.commit()
+            logger.info("✅ Added index device_location_history.idx_dlh_device_time")
 except Exception as e:
-    logger.warning(f"⚠️ Could not auto-ensure versions.scheduled_at column: {e}")
+    logger.warning(f"⚠️ Could not auto-ensure schema migrations: {e}")
 
 # Ensure directories exist
 ensure_directory_exists(settings.APK_STORAGE_PATH)

@@ -20,6 +20,7 @@ class Device(Base):
     last_check_time = Column(DateTime, default=get_hkt_now)
     additional_info = Column(Text)  # JSON field for extra data
     notes = Column(Text)  # Admin notes
+    department_code = Column(String(50), nullable=True, index=True)
     is_active = Column(Boolean, default=True)
 
     is_online = Column(Boolean, default=False)

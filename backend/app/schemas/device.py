@@ -14,6 +14,7 @@ class DeviceInfo(DeviceBase):
 class DeviceCreate(DeviceBase):
     additional_info: Optional[Dict] = None
     notes: Optional[str] = None
+    department_code: Optional[str] = None
 
 class DeviceUpdate(BaseModel):
     device_model: Optional[str] = None
@@ -21,6 +22,7 @@ class DeviceUpdate(BaseModel):
     app_version: Optional[str] = None
     additional_info: Optional[Dict] = None
     notes: Optional[str] = None
+    department_code: Optional[str] = None
     is_active: Optional[bool] = None
 
 class Device(DeviceBase):
@@ -28,6 +30,7 @@ class Device(DeviceBase):
     last_check_time: datetime
     additional_info: Optional[str] = None
     notes: Optional[str] = None
+    department_code: Optional[str] = None
     is_active: bool
     device_api_key: Optional[str] = None
     is_online: Optional[bool] = False

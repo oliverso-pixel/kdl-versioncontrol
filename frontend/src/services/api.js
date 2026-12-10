@@ -224,6 +224,13 @@ class ApiService {
     }
   }
 
+  async updateVersion(versionId, versionData) {
+    return this.request(`/api/admin/versions/${versionId}`, {
+      method: 'PUT',
+      body: JSON.stringify(versionData),
+    });
+  }
+
   async deleteVersion(versionId, permanent = false, deleteFile = false) {
     return this.request(`/api/admin/versions/${versionId}?permanent=${permanent}&delete_file=${deleteFile}`, {
       method: 'DELETE',
@@ -304,6 +311,16 @@ class ApiService {
   async getDeviceLocationHistory(androidId, date = null) {
     const query = date ? `?date=${encodeURIComponent(date)}` : '';
     return this.request(`/api/v2/admin/devices/${androidId}/location-history${query}`);
+  }
+  async getDeviceBatteryHistory(androidId, { date = null, hours = 24, limit = 600 } = {}) {
+    const params = new URLSearchParams();
+    if (date) {
+      params.append('date', date);
+    } else {
+      params.append('hours', String(hours));
+    }
+    params.append('limit', String(limit));
+    return this.request(`/api/v2/admin/devices/${encodeURIComponent(androidId)}/battery-history?${params.toString()}`);
   }
   // System settings
   async getSystemSettings() {

@@ -4,7 +4,9 @@
 
 body {
   margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',
+  background-color: #f8fafc;
+  color: #0f172a;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',
     'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue',
     sans-serif;
   -webkit-font-smoothing: antialiased;
@@ -103,31 +105,31 @@ code {
 }
 
 .form-input {
-  @apply mt-1 block w-full rounded-md border border-gray-300 bg-white shadow-sm px-3 py-2 text-sm focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200 focus:outline-none;
+  @apply mt-1 block w-full rounded-xl border border-slate-300 bg-white shadow-sm px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 focus:outline-none transition;
 }
 
 .form-select {
-  @apply block w-full appearance-none rounded-md border border-gray-300 bg-white shadow-sm px-3 py-2 pr-10 text-sm focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200 focus:outline-none;
+  @apply block w-full appearance-none rounded-xl border border-slate-300 bg-white shadow-sm px-3.5 py-2 pr-10 text-sm text-slate-900 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 focus:outline-none transition;
 }
 
 .modal-primary-button {
-  @apply w-full inline-flex justify-center rounded-md border border-transparent shadow-sm px-4 py-2 bg-indigo-600 text-base font-medium text-white hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 sm:ml-3 sm:w-auto sm:text-sm;
+  @apply w-full inline-flex justify-center rounded-xl border border-transparent shadow-sm px-4 py-2 bg-indigo-600 text-sm font-semibold text-white hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 sm:ml-3 sm:w-auto transition;
 }
 
 .modal-secondary-button {
-  @apply mt-3 w-full inline-flex justify-center rounded-md border border-gray-300 shadow-sm px-4 py-2 bg-white text-base font-medium text-gray-700 hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 sm:mt-0 sm:ml-3 sm:w-auto sm:text-sm;
+  @apply mt-3 w-full inline-flex justify-center rounded-xl border border-slate-300 shadow-sm px-4 py-2 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 sm:mt-0 sm:ml-3 sm:w-auto transition;
 }
 
 .permission-modal-secondary-button {
-  @apply px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-md hover:bg-gray-50 transition-colors;
+  @apply px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-xl hover:bg-slate-50 transition-colors;
 }
 
 .permission-modal-primary-button {
-  @apply px-4 py-2 text-sm font-medium text-white bg-indigo-600 rounded-md hover:bg-indigo-700 transition-colors shadow-sm;
+  @apply px-4 py-2 text-sm font-medium text-white bg-indigo-600 rounded-xl hover:bg-indigo-700 transition-colors shadow-sm;
 }
 
 .modal-overlay {
-  @apply fixed inset-0 bg-slate-950/40 backdrop-blur-sm flex items-center justify-center p-4;
+  @apply fixed inset-0 z-40 bg-slate-950/50 backdrop-blur-sm flex items-center justify-center p-4;
 }
 
 .app-option {
@@ -153,8 +155,7 @@ code {
 }
 
 .modal-container {
-  @apply bg-white rounded-[1.5rem] shadow-2xl p-4 w-full max-w-5xl max-h-[90vh] overflow-hidden relative border border-slate-200;
-  @apply z-50;
+  @apply bg-white rounded-[1.5rem] shadow-2xl p-6 w-full max-w-5xl max-h-[90vh] overflow-y-auto relative border border-slate-200 z-50;
 }
 
 .popup-label-day {

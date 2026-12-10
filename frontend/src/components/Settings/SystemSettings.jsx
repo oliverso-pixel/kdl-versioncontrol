@@ -67,12 +67,8 @@ const SystemSettings = () => {
   ];
 
   return (
-    <div className="w-full min-h-screen bg-slate-50 px-4 py-6 sm:px-6 lg:px-8">
-      <div className="flex flex-col gap-3 mb-6">
-        <h1 className="text-2xl font-semibold text-slate-900">系統設定</h1>
-      </div>
-
-      <div className="w-full bg-white shadow rounded-2xl border border-gray-200 overflow-hidden">
+    <div className="w-full space-y-6">
+      <div className="w-full bg-white shadow-sm rounded-2xl border border-slate-200 overflow-hidden">
         <div className="border-b border-gray-200 bg-slate-50">
           <nav className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4 overflow-x-auto" aria-label="Tabs">
             <div className="flex flex-wrap gap-2">

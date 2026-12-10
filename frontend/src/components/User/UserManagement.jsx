@@ -523,13 +523,16 @@ const UserManagement = () => {
   }
 
   return (
-    <div>
-      <div className="flex justify-between items-center mb-6">
-        <h1 className="text-2xl font-bold text-gray-900">後台帳號管理</h1>
+    <div className="space-y-5">
+      <div className="flex flex-wrap justify-between items-center gap-3 bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+        <div>
+          <h2 className="text-xl font-bold text-slate-900">帳號與部門權限清單</h2>
+          <p className="text-xs text-slate-500 mt-0.5">共 {filteredUsers.length} 位管理員帳號</p>
+        </div>
         {hasManagePermission && (
           <button
             onClick={() => setShowCreateModal(true)}
-            className="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-indigo-600 hover:bg-indigo-700"
+            className="inline-flex items-center px-4 py-2 border border-transparent text-sm font-semibold rounded-xl shadow-sm text-white bg-indigo-600 hover:bg-indigo-700 transition"
           >
             <Plus className="h-4 w-4 mr-2" />
             新增使用者
@@ -538,20 +541,20 @@ const UserManagement = () => {
       </div>
 
       {/* 搜尋欄 */}
-      <div className="mb-4 flex items-center gap-2">
+      <div className="flex items-center gap-2 bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
         <input
           type="text"
           value={searchTerm}
           onChange={(e) => setSearchTerm(e.target.value)}
           placeholder="搜尋使用者、Email、部門代碼..."
-          className="form-input w-full max-w-md"
+          className="form-input mt-0 w-full max-w-md"
         />
         {searchTerm && (
-          <button onClick={() => setSearchTerm('')} className="ml-2 px-3 py-2 bg-gray-100 rounded border border-gray-200 text-sm">清除</button>
+          <button onClick={() => setSearchTerm('')} className="px-3 py-2 bg-slate-100 hover:bg-slate-200 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700">清除</button>
         )}
       </div>
 
-      <div className="bg-white shadow overflow-hidden sm:rounded-lg overflow-x-auto max-w-full">
+      <div className="bg-white shadow-sm border border-slate-200 overflow-hidden rounded-2xl overflow-x-auto max-w-full">
         <table className="min-w-full divide-y divide-gray-200">
           <thead className="bg-gray-50">
             <tr>

@@ -1,33 +1,34 @@
 import React, { useState, useEffect } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import {
-  Home, Package, GitBranch, Smartphone, Users,
-  Settings, LogOut, Menu, Bell
+  LayoutDashboard, Package, Smartphone, Users,
+  Settings, LogOut, Menu, ShieldCheck
 } from 'lucide-react';
 import Login from './components/Auth/Login';
 import ForgotPassword from './components/User/ForgotPassword';
 import Dashboard from './components/Dashboard/Dashboard';
-import ApplicationManagement from './components/Applications/ApplicationManagement';
-import BranchManagement from './components/Branches/BranchManagement';
-import VersionManagement from './components/Versions/VersionManagement';
 import DeviceMonitoring from './components/Devices/DeviceMonitoring';
-import UpdateLogs from './components/Logs/UpdateLogs';
 import SystemSettings from './components/Settings/SystemSettings';
-import NotificationCenter from './components/Notifications/NotificationCenter';
 import StoreManagement from './components/Store/StoreManagement';
 import UserManagement from './components/User/UserManagement';
 import AutoLogoutProvider from './components/AutoLogoutProvider';
-import './App.css';
 import AuthUser from './models/AuthUser';
 import api from './services/api';
 import pkg from '../package.json';
 
 const FRONTEND_VERSION = pkg.version;
 
+const VIEW_META = {
+  dashboard: { title: '營運儀表板', subtitle: '即時掌握裝置在線狀態、部門分佈與企業商城概況' },
+  store: { title: '企業商城與版本控管', subtitle: '管理企業內部應用程式、發布頻道、定時更新與版本配置' },
+  devices: { title: '設備監控中心', subtitle: '依部門篩選平板裝置、檢視電量走勢、Wi-Fi 狀態與遠端控制' },
+  users_v2: { title: '帳號與權限管理', subtitle: '設定後台管理員帳號、部門歸屬與 App 存取權限' },
+  settings: { title: '系統設定', subtitle: '管理一般參數、安全性策略、API 金鑰與資料庫維護' },
+};
+
 function MainLayout({ setIsAuthenticated }) {
   const [currentView, setCurrentView] = useState('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [showNotifications, setShowNotifications] = useState(false);
   const [apiMeta, setApiMeta] = useState({ api_version: null, env: null });
   const user = AuthUser.fromStorage();
 
@@ -44,43 +45,20 @@ function MainLayout({ setIsAuthenticated }) {
     setIsAuthenticated(false);
   };
 
-  // const navigation = user.apiMode === 'v1' ? [
-  //   { name: '儀表板', icon: Home, view: 'dashboard' },
-  //   { name: '應用程式管理', icon: Package, view: 'applications' },
-  //   { name: '分支管理', icon: GitBranch, view: 'branches' },
-  //   { name: '版本管理', icon: GitBranch, view: 'versions' },
-  //   { name: '設備監控', icon: Smartphone, view: 'devices' },
-  //   { name: '系統設定', icon: Settings, view: 'settings' },
-  // ] : [
-  //   { name: '儀表板', icon: Home, view: 'dashboard' },
-  //   ...(user.isAccessibleLevel(1) ? [{ name: '企業商城 (App/版控)', icon: Package, view: 'store' }] : []),
-  //   ...(user.isAccessibleLevel(1) ? [{ name: '設備監控', icon: Smartphone, view: 'devices' }] : []),
-  //   ...(user.isAccessibleLevel(3) ? [{ name: '帳號管理', icon: Users, view: 'users_v2' }] : []),
-  //   ...(user.isAccessibleLevel(3) ? [{ name: '系統設定', icon: Settings, view: 'settings' }] : []),
-  // ];
-
   const navigation = [
-    { name: '儀表板', icon: Home, view: 'dashboard' },
-    ...(user.isAccessibleLevel(1) ? [{ name: '企業商城 (App/版控)', icon: Package, view: 'store' }] : []),
+    { name: '營運儀表板', icon: LayoutDashboard, view: 'dashboard' },
+    ...(user.isAccessibleLevel(1) ? [{ name: '企業商城', icon: Package, view: 'store' }] : []),
     ...(user.isAccessibleLevel(1) ? [{ name: '設備監控', icon: Smartphone, view: 'devices' }] : []),
     ...(user.isAccessibleLevel(3) ? [{ name: '帳號管理', icon: Users, view: 'users_v2' }] : []),
     ...(user.isAccessibleLevel(3) ? [{ name: '系統設定', icon: Settings, view: 'settings' }] : []),
   ];
 
+  const activeMeta = VIEW_META[currentView] || VIEW_META.dashboard;
+
   const renderContent = () => {
     switch (currentView) {
       case 'dashboard':
-        return <Dashboard />;
-      case 'applications':
-        return <ApplicationManagement />;
-      case 'branches':
-        return <BranchManagement />;
-      case 'versions':
-        return <VersionManagement />;
-      case 'logs':
-        return <UpdateLogs />;
-      case 'settings':
-        return <SystemSettings />;
+        return <Dashboard onNavigate={setCurrentView} />;
       case 'store':
         return <StoreManagement />;
       case 'devices':
@@ -90,95 +68,149 @@ function MainLayout({ setIsAuthenticated }) {
           return <Navigate to="/" replace />;
         }
         return <UserManagement />;
+      case 'settings':
+        return <SystemSettings />;
       default:
-        return <Dashboard />;
+        return <Dashboard onNavigate={setCurrentView} />;
     }
   };
 
   return (
-    <div className="h-screen flex overflow-hidden bg-gray-100">
+    <div className="h-screen flex overflow-hidden bg-slate-50 text-slate-900">
       {/* Sidebar */}
-      <div className={`${sidebarOpen ? 'w-64' : 'w-16'} bg-gray-800 transition-all duration-300`}>
-        <div className="flex h-full flex-col">
-          <div className="flex h-16 items-center justify-between px-4">
-            <h2 className={`text-white font-semibold ${sidebarOpen ? 'block' : 'hidden'}`}>
-              版本控制中心
-            </h2>
-            <button
-              onClick={() => setSidebarOpen(!sidebarOpen)}
-              className="text-gray-300 hover:text-white"
-            >
-              <Menu className="h-6 w-6" />
-            </button>
-          </div>
+      <aside className={`${sidebarOpen ? 'w-64' : 'w-[76px]'} bg-slate-950 text-slate-100 border-r border-slate-800/80 transition-all duration-300 flex flex-col shrink-0`}>
+        {/* Brand Bar */}
+        <div className="flex h-16 items-center justify-between px-4 border-b border-slate-800/80">
+          {sidebarOpen && (
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-indigo-600 flex items-center justify-center shadow-sm shadow-indigo-500/30 shrink-0">
+                <ShieldCheck className="w-4 h-4 text-white" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-sm font-bold tracking-tight text-white truncate">KDL MDM</p>
+                <p className="text-[10px] text-slate-400 truncate">企業裝置管理控制台</p>
+              </div>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(!sidebarOpen)}
+            className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800/80 transition mx-auto sm:mx-0"
+            title={sidebarOpen ? '收合選單' : '展開選單'}
+          >
+            <Menu className="h-5 w-5" />
+          </button>
+        </div>
 
-          {sidebarOpen && user.userName && (
-            <div className="px-4 py-2 text-xs text-gray-400 border-b border-gray-700 space-y-1">
-              <div>
-                當前用戶: {user.userName} ({user.departmentCode || '無部門'})
+        {/* User Profile Card */}
+        {sidebarOpen && user.userName && (
+          <div className="mx-3 mt-4 p-3 rounded-2xl bg-slate-900/90 border border-slate-800">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-xl bg-indigo-500/20 border border-indigo-400/30 text-indigo-300 flex items-center justify-center text-xs font-bold uppercase shrink-0">
+                {user.userName.slice(0, 2)}
               </div>
-              <div className="flex items-center gap-2 pt-1">
-                <span className="text-gray-500">API</span>
-                <span className="text-gray-300 font-mono">v{apiMeta.api_version || '-'}</span>
-                {apiMeta.env && (
-                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                    apiMeta.env === 'dev'
-                      ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                      : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                  }`}>
-                    {apiMeta.env.toUpperCase()}
-                  </span>
-                )}
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-white truncate">{user.userName}</p>
+                <p className="text-[11px] text-slate-400 truncate">
+                  {user.departmentCode || '全公司 / 未指定部門'}
+                </p>
               </div>
-              <div className="flex items-center gap-2">
-                <span className="text-gray-500">UI</span>
-                <span className="text-gray-300 font-mono">v{FRONTEND_VERSION}</span>
+            </div>
+          </div>
+        )}
+
+        {/* Navigation */}
+        <nav className="flex-1 space-y-1 px-3 py-4 overflow-y-auto">
+          {navigation.map((item) => {
+            const active = currentView === item.view;
+            return (
+              <button
+                key={item.name}
+                type="button"
+                onClick={() => setCurrentView(item.view)}
+                title={!sidebarOpen ? item.name : undefined}
+                className={`group flex items-center px-3 py-2.5 text-sm font-medium rounded-xl w-full transition ${
+                  active
+                    ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-600/30'
+                    : 'text-slate-300 hover:bg-slate-900 hover:text-white'
+                }`}
+              >
+                <item.icon className={`${sidebarOpen ? 'mr-3' : 'mx-auto'} h-5 w-5 flex-shrink-0 ${active ? 'text-white' : 'text-slate-400 group-hover:text-slate-200'}`} />
+                {sidebarOpen && <span className="truncate">{item.name}</span>}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Version Strip + Logout */}
+        <div className="p-3 border-t border-slate-800/80 space-y-2">
+          {sidebarOpen && (
+            <div className="px-3 py-2 rounded-xl bg-slate-900/70 text-[11px] text-slate-400 space-y-1">
+              <div className="flex items-center justify-between">
+                <span>API</span>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-slate-200 font-mono">v{apiMeta.api_version || '-'}</span>
+                  {apiMeta.env && (
+                    <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                      apiMeta.env === 'dev'
+                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                        : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                    }`}>
+                      {apiMeta.env.toUpperCase()}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center justify-between">
+                <span>UI</span>
+                <span className="text-slate-200 font-mono">v{FRONTEND_VERSION}</span>
               </div>
             </div>
           )}
 
-          <nav className="flex-1 space-y-1 px-2 py-4">
-            {navigation.map((item) => (
-              <button
-                key={item.name}
-                onClick={() => setCurrentView(item.view)}
-                className={`${currentView === item.view ? 'bg-gray-900 text-white' : 'text-gray-300 hover:bg-gray-700 hover:text-white'
-                  } group flex items-center px-2 py-2 text-sm font-medium rounded-md w-full`}
-              >
-                <item.icon className="mr-3 h-6 w-6 flex-shrink-0" />
-                <span className={sidebarOpen ? 'block' : 'hidden'}>{item.name}</span>
-              </button>
-            ))}
-          </nav>
-
-          <div className="p-4">
-            <button
-              onClick={handleLogout} className="text-gray-300 hover:bg-gray-700 hover:text-white group flex items-center px-2 py-2 text-sm font-medium rounded-md w-full"
-            >
-              <LogOut className="mr-3 h-6 w-6 flex-shrink-0" />
-              <span className={sidebarOpen ? 'block' : 'hidden'}>登出</span>
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Main content */}
-      <div className="flex-1 overflow-y-auto">
-        <div className="bg-white shadow-sm px-8 py-4 flex justify-end">
           <button
-            onClick={() => setShowNotifications(!showNotifications)} className="text-gray-500 hover:text-gray-700"
+            type="button"
+            onClick={handleLogout}
+            title={!sidebarOpen ? '登出' : undefined}
+            className="text-slate-300 hover:bg-rose-500/10 hover:text-rose-300 group flex items-center px-3 py-2.5 text-sm font-medium rounded-xl w-full transition"
           >
-            <Bell className="h-6 w-6" />
+            <LogOut className={`${sidebarOpen ? 'mr-3' : 'mx-auto'} h-5 w-5 flex-shrink-0 text-slate-400 group-hover:text-rose-300`} />
+            {sidebarOpen && <span>登出系統</span>}
           </button>
         </div>
+      </aside>
 
-        <main className="p-8">
-          {renderContent()}
+      {/* Main content */}
+      <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+        <header className="sticky top-0 z-10 bg-white/90 backdrop-blur border-b border-slate-200/80 px-6 py-3.5 flex items-center justify-between gap-4 shrink-0">
+          <div className="min-w-0">
+            <h1 className="text-lg font-bold text-slate-900 tracking-tight truncate">{activeMeta.title}</h1>
+            <p className="text-xs text-slate-500 truncate hidden sm:block">{activeMeta.subtitle}</p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {user.departmentCode && (
+              <span className="hidden md:inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-slate-100 text-slate-700 border border-slate-200">
+                部門: {user.departmentCode}
+              </span>
+            )}
+            {apiMeta.env && (
+              <span className={`inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
+                apiMeta.env === 'dev'
+                  ? 'bg-amber-50 text-amber-700 border-amber-200'
+                  : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+              }`}>
+                {apiMeta.env === 'dev' ? 'DEV 測試環境' : 'PRO 正式環境'}
+              </span>
+            )}
+          </div>
+        </header>
+
+        <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
+          <div className="max-w-[1600px] mx-auto">
+            {renderContent()}
+          </div>
         </main>
       </div>
-
-      {/* Notification Center */}
-      {showNotifications && <NotificationCenter />}
     </div>
   );
 }
@@ -214,7 +246,13 @@ function App() {
     setAuthStateTick(prev => prev + 1);
   };
 
-  if (loading) return <div className="h-screen flex items-center justify-center">載入中...</div>;
+  if (loading) {
+    return (
+      <div className="h-screen flex items-center justify-center bg-slate-50 text-slate-500 text-sm">
+        載入系統中...
+      </div>
+    );
+  }
 
   return (
     <BrowserRouter>

@@ -69,8 +69,8 @@ export default function ForgotPassword() {
     };
 
     return (
-        <div className="min-h-screen flex items-center justify-center bg-gray-100 px-4">
-            <div className="bg-white shadow-md rounded-lg p-6 w-full max-w-md">
+        <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-slate-950 via-slate-900 to-indigo-950 px-4">
+            <div className="bg-white shadow-2xl border border-slate-200/80 rounded-3xl p-8 w-full max-w-md">
 
                 {/* 標題切換：成功後顯示完成標題 */}
                 <h2 className="text-xl font-bold text-gray-800 mb-2">

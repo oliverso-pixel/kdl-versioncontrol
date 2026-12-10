@@ -28,6 +28,11 @@ const StoreManagement = () => {
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [isDeleting, setIsDeleting] = useState(false);
 
+  // 強制更新切換確認對話框狀態
+  const [forceUpdateTarget, setForceUpdateTarget] = useState(null);
+  const [pushForceNow, setPushForceNow] = useState(true);
+  const [isUpdatingForce, setIsUpdatingForce] = useState(false);
+
   // 表單資料狀態
   const [appFormData, setAppFormData] = useState({ app_id: '', name: '', description: '', default_config: '{}'});
   const [branchFormData, setBranchFormData] = useState({ branch_name: '', description: '' });
@@ -283,10 +288,12 @@ const fetchApps = async () => {
         const res = await api.deleteBranch(deleteTarget.branchId, true, deleteApkFiles);
         const removedVersions = res.deleted_versions ?? deleteTarget.versionCount;
         const removedFilesText = deleteApkFiles ? `、${res.deleted_files ?? 0} 個 APK 檔案` : '';
-        alert(`已永久刪除頻道 [${deleteTarget.branchName}]（移除 ${removedVersions} 個版本${removedFilesText}）`);
+        const invalidatedText = res?.invalidated_pending_commands > 0 ? `、作廢 ${res.invalidated_pending_commands} 筆未送達安裝指令` : '';
+        alert(`已永久刪除頻道 [${deleteTarget.branchName}]（移除 ${removedVersions} 個版本${removedFilesText}${invalidatedText}）`);
       } else {
-        await api.deleteVersion(deleteTarget.versionId, true, deleteApkFiles);
-        alert(`已永久刪除版本 ${deleteTarget.versionName} (code ${deleteTarget.versionCode})`);
+        const res = await api.deleteVersion(deleteTarget.versionId, true, deleteApkFiles);
+        const invalidatedText = res?.invalidated_pending_commands > 0 ? `，並作廢 ${res.invalidated_pending_commands} 筆未送達安裝指令` : '';
+        alert(`已永久刪除版本 ${deleteTarget.versionName} (code ${deleteTarget.versionCode})${invalidatedText}`);
       }
       setDeleteTarget(null);
       await openAppDetails(rawApp.app_id);
@@ -295,6 +302,56 @@ const fetchApps = async () => {
       alert('永久刪除失敗：' + (err.message || '伺服器錯誤'));
     } finally {
       setIsDeleting(false);
+    }
+  };
+
+  // ===================== 強制更新標記切換邏輯 =====================
+  const openForceUpdateModal = (version, branchName, isLatest) => {
+    if (!version?.id) {
+      alert('找不到版本 ID，請重新整理頁面後再試');
+      return;
+    }
+    setPushForceNow(Boolean(isLatest));
+    setForceUpdateTarget({
+      versionId: version.id,
+      versionName: version.version_name,
+      versionCode: version.version_code,
+      branchName,
+      currentForceUpdate: !!version.force_update,
+      isLatest: Boolean(isLatest),
+    });
+  };
+
+  const handleConfirmForceUpdateToggle = async () => {
+    if (!forceUpdateTarget) return;
+    const nextForce = !forceUpdateTarget.currentForceUpdate;
+    const shouldPush = nextForce && forceUpdateTarget.isLatest && pushForceNow;
+
+    setIsUpdatingForce(true);
+    try {
+      const res = await api.updateVersion(forceUpdateTarget.versionId, {
+        force_update: nextForce,
+        push_to_devices: shouldPush,
+      });
+      if (nextForce) {
+        if (shouldPush) {
+          alert(`已開啟強制更新（線上推送 ${res.force_update_pushed ?? 0} 台，離線佇列 ${res.force_update_queued ?? 0} 台）`);
+        } else {
+          alert(`已將 ${forceUpdateTarget.versionName} 標記為強制更新版本`);
+        }
+      } else {
+        const invalidatedText = res?.invalidated_pending_commands > 0
+          ? `（已作廢 ${res.invalidated_pending_commands} 筆未送達安裝指令）`
+          : '';
+        alert(`已關閉 ${forceUpdateTarget.versionName} 的強制更新標記${invalidatedText}`);
+      }
+      setForceUpdateTarget(null);
+      await openAppDetails(rawApp.app_id);
+      fetchApps();
+    } catch (err) {
+      alert('更新強制更新狀態失敗：' + (err.message || '伺服器錯誤'));
+    } finally {
+      setIsUpdatingForce(false);
     }
   };
 
@@ -307,7 +364,7 @@ const fetchApps = async () => {
         </button>
         
         {/* App 標頭區 */}
-        <div className="bg-white p-6 rounded-lg shadow mb-6 border-t-4 border-indigo-600 flex justify-between items-start">
+        <div className="bg-white p-6 rounded-2xl shadow-sm mb-6 border border-slate-200 border-t-4 border-t-indigo-600 flex flex-col sm:flex-row justify-between items-start gap-4">
           <div>
             <h2 className="text-3xl font-bold text-gray-900">{appDetails.name}</h2>
             <p className="text-gray-500 font-mono mt-1">{appDetails.app_id}</p>
@@ -341,26 +398,26 @@ const fetchApps = async () => {
         </div>
 
         {/* 版本與分支管理區 */}
-        <div className="flex justify-between items-center mb-4">
-          <h3 className="text-2xl font-bold text-gray-800">發布頻道與版本</h3>
+        <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
+          <h3 className="text-xl font-bold text-slate-900">發布頻道與版本</h3>
           <div className="flex gap-2">
-            <button onClick={() => setShowBranchModal(true)} className="bg-white border border-indigo-600 text-indigo-600 hover:bg-indigo-50 px-4 py-2 rounded flex items-center transition">
+            <button onClick={() => setShowBranchModal(true)} className="bg-white border border-indigo-600 text-indigo-600 hover:bg-indigo-50 px-4 py-2 rounded-xl flex items-center text-sm font-semibold transition">
               <GitBranch className="w-4 h-4 mr-2"/> 新增頻道 (Branch)
             </button>
-            <button onClick={() => setShowVersionModal(true)} className="bg-indigo-600 text-white hover:bg-indigo-700 px-4 py-2 rounded flex items-center shadow transition">
+            <button onClick={() => setShowVersionModal(true)} className="bg-indigo-600 text-white hover:bg-indigo-700 px-4 py-2 rounded-xl flex items-center text-sm font-semibold shadow-sm transition">
               <UploadCloud className="w-4 h-4 mr-2"/> 發布新版本 (APK)
             </button>
           </div>
         </div>
         
         {(!appDetails.branches || appDetails.branches.length === 0) ? (
-          <div className="bg-white p-8 rounded-lg shadow text-center text-gray-500 border border-dashed border-gray-300 mb-6">
+          <div className="bg-white p-8 rounded-2xl shadow-sm text-center text-slate-500 border border-dashed border-slate-300 mb-6">
             目前尚未建立任何發布頻道，請點擊右上方「新增頻道 (Branch)」建立。
           </div>
         ) : (
         appDetails.branches.map(b => (
-          <div key={b.id || b.branch_name} className="bg-white p-6 rounded-lg shadow mb-6 relative overflow-hidden">
-            <div className="absolute top-0 left-0 w-2 h-full bg-blue-500"></div>
+          <div key={b.id || b.branch_name} className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200 mb-6 relative overflow-hidden">
+            <div className="absolute top-0 left-0 w-1.5 h-full bg-indigo-500"></div>
             
             <div className="flex justify-between items-center mb-4 ml-2">
               <div>
@@ -444,6 +501,17 @@ const fetchApps = async () => {
                     </button>
 
                     <button
+                      onClick={() => openForceUpdateModal(b.latest_version, b.branch_name, true)}
+                      className={`px-3 py-2 rounded border transition text-sm ${
+                        b.latest_version.force_update
+                          ? 'bg-amber-50 text-amber-700 border-amber-300 hover:bg-amber-100'
+                          : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-100'
+                      }`}
+                    >
+                      {b.latest_version.force_update ? '關閉強制更新' : '設為強制更新'}
+                    </button>
+
+                    <button
                       onClick={() => openDeleteVersionModal(b.latest_version, b.branch_name)}
                       className="bg-red-50 text-red-600 border border-red-200 hover:bg-red-100 px-3 py-2 rounded flex items-center transition text-sm"
                     >
@@ -473,7 +541,14 @@ const fetchApps = async () => {
                         <tbody className="bg-white divide-y divide-gray-200">
                           {b.version_history.slice(1).map((vh, idx) => (
                             <tr key={vh.id || idx} className="hover:bg-gray-50">
-                              <td className="px-4 py-2 whitespace-nowrap">{vh.version_name}</td>
+                              <td className="px-4 py-2 whitespace-nowrap">
+                                {vh.version_name}
+                                {vh.force_update && (
+                                  <span className="ml-2 px-1.5 py-0.5 text-[11px] font-semibold bg-red-100 text-red-700 rounded">
+                                    強制
+                                  </span>
+                                )}
+                              </td>
                               <td className="px-4 py-2 whitespace-nowrap">{vh.version_code}</td>
                               <td className="px-4 py-2 whitespace-nowrap">
                                 {new Date(vh.created_at).toLocaleString()}
@@ -496,6 +571,17 @@ const fetchApps = async () => {
                                       <Download className="w-3.5 h-3.5 mr-1"/> 下載
                                     </button>
                                   )}
+                                  <button
+                                    onClick={() => openForceUpdateModal(vh, b.branch_name, false)}
+                                    className={`px-2 py-1 rounded border text-xs inline-flex items-center transition ${
+                                      vh.force_update
+                                        ? 'text-amber-700 border-amber-300 bg-amber-50 hover:bg-amber-100'
+                                        : 'text-gray-700 border-gray-300 bg-white hover:bg-gray-100'
+                                    }`}
+                                    title={vh.force_update ? '關閉強制更新標記' : '標記為強制更新版本'}
+                                  >
+                                    {vh.force_update ? '關閉強制' : '設為強制'}
+                                  </button>
                                   <button
                                     onClick={() => openDeleteVersionModal(vh, b.branch_name)}
                                     className="text-red-600 hover:text-red-800 px-2 py-1 rounded border border-red-200 bg-red-50 hover:bg-red-100 text-xs inline-flex items-center transition"
@@ -900,17 +986,90 @@ const fetchApps = async () => {
             </div>
           </div>
         )}
+
+        {/* 強制更新標記切換確認 Modal */}
+        {forceUpdateTarget && (
+          <div className="modal-overlay">
+            <div className={`modal-container max-w-md border-t-4 ${forceUpdateTarget.currentForceUpdate ? 'border-amber-500' : 'border-indigo-600'}`}>
+              <h3 className="text-lg font-bold text-gray-900 mb-3">
+                {forceUpdateTarget.currentForceUpdate ? '關閉強制更新標記' : '設為強制更新版本'}
+              </h3>
+
+              <div className="space-y-3 text-sm text-gray-700">
+                <div className="bg-gray-50 border border-gray-200 rounded p-3 space-y-1">
+                  <div>
+                    <span className="font-semibold">應用程式：</span>
+                    {appDetails.name} (<span className="font-mono">{appDetails.app_id}</span>)
+                  </div>
+                  <div>
+                    <span className="font-semibold">頻道：</span>
+                    <span className="font-mono">{forceUpdateTarget.branchName}</span>
+                  </div>
+                  <div>
+                    <span className="font-semibold">目標版本：</span>
+                    <span className="font-mono">
+                      {forceUpdateTarget.versionName} (code {forceUpdateTarget.versionCode})
+                    </span>
+                  </div>
+                </div>
+
+                {forceUpdateTarget.currentForceUpdate ? (
+                  <p className="text-amber-800 bg-amber-50 border border-amber-200 rounded p-2.5 text-xs">
+                    關閉後，裝置檢查更新或同步 App 清單時將不再被強制更新至此版本，並會同時作廢該版本尚未送達離線裝置的強制安裝指令。
+                  </p>
+                ) : forceUpdateTarget.isLatest ? (
+                  <label className="flex items-start gap-2 pt-1 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5 h-4 w-4 text-indigo-600 focus:ring-indigo-500 border-gray-300 rounded"
+                      checked={pushForceNow}
+                      onChange={(e) => setPushForceNow(e.target.checked)}
+                    />
+                    <span>同時立即向所有版本較舊的裝置推送更新（離線裝置將於重連後自動補送）</span>
+                  </label>
+                ) : (
+                  <p className="text-gray-600 bg-gray-100 border border-gray-200 rounded p-2.5 text-xs">
+                    此為歷史版本，僅修改標記不會立即推送；若未來較新版本被刪除、此版本遞補為最新版時才會生效。
+                  </p>
+                )}
+              </div>
+
+              <div className="flex justify-end gap-2 mt-6 pt-4 border-t">
+                <button
+                  type="button"
+                  disabled={isUpdatingForce}
+                  onClick={() => setForceUpdateTarget(null)}
+                  className="modal-secondary-button"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={isUpdatingForce}
+                  onClick={handleConfirmForceUpdateToggle}
+                  className={`text-white px-4 py-2 rounded font-medium text-sm transition disabled:opacity-50 ${
+                    forceUpdateTarget.currentForceUpdate
+                      ? 'bg-amber-600 hover:bg-amber-700'
+                      : 'bg-indigo-600 hover:bg-indigo-700'
+                  }`}
+                >
+                  {isUpdatingForce ? '更新中...' : '確認修改'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
 
   // ===================== 渲染首頁 (App 列表) =====================
   return (
-    <div>
-      <div className="flex justify-between items-center mb-8">
+    <div className="space-y-6">
+      <div className="flex flex-wrap justify-between items-center gap-4 bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
         <div>
-          <h1 className="text-3xl font-extrabold text-gray-900 tracking-tight">企業商城管理</h1>
-          <p className="text-gray-500 mt-2">管理所有對內部與設備發布的應用程式版本</p>
+          <h2 className="text-xl font-bold text-slate-900">應用程式目錄</h2>
+          <p className="text-xs text-slate-500 mt-0.5">點擊卡片管理各應用程式的發布頻道、強制更新與預設配置</p>
         </div>
         <button 
           onClick={() => {
@@ -918,30 +1077,30 @@ const fetchApps = async () => {
             setAppFormData({ app_id: '', name: '', description: '', default_config: '{}' });
             setShowAppModal(true);
           }}
-          className="bg-indigo-600 text-white px-5 py-2.5 rounded-lg flex items-center shadow-md hover:bg-indigo-700 transition font-medium"
+          className="bg-indigo-600 text-white px-4 py-2.5 rounded-xl flex items-center shadow-sm hover:bg-indigo-700 transition font-semibold text-sm"
         >
-          <Plus className="w-5 h-5 mr-2"/> 新增應用程式
+          <Plus className="w-4 h-4 mr-2"/> 新增應用程式
         </button>
       </div>
       
       {apps.length === 0 ? (
-         <div className="text-center py-20 bg-white rounded-lg shadow border border-gray-200">
-           <Package className="w-16 h-16 text-gray-300 mx-auto mb-4" />
-           <p className="text-gray-500 text-lg">目前商城沒有任何應用程式，請點擊右上方按鈕新增。</p>
+         <div className="text-center py-20 bg-white rounded-2xl shadow-sm border border-slate-200">
+           <Package className="w-16 h-16 text-slate-300 mx-auto mb-4" />
+           <p className="text-slate-500 text-base">目前商城沒有任何應用程式，請點擊右上方按鈕新增。</p>
          </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
           {apps.map(app => (
-            <div key={app.app_id} onClick={() => openAppDetails(app.app_id)} className="bg-white p-6 rounded-xl shadow-sm border border-gray-200 cursor-pointer hover:shadow-lg hover:-translate-y-1 transition duration-200 flex flex-col items-center text-center group">
-              <div className="w-20 h-20 bg-indigo-50 rounded-full flex items-center justify-center mb-4 group-hover:bg-indigo-100 transition">
-                <Package className="w-10 h-10 text-indigo-600" />
+            <div key={app.app_id} onClick={() => openAppDetails(app.app_id)} className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200 cursor-pointer hover:shadow-md hover:border-indigo-300 hover:-translate-y-0.5 transition duration-200 flex flex-col items-center text-center group">
+              <div className="w-16 h-16 bg-indigo-50 rounded-2xl flex items-center justify-center mb-4 group-hover:bg-indigo-100 transition">
+                <Package className="w-8 h-8 text-indigo-600" />
               </div>
-              <h3 className="text-xl font-bold text-gray-900">{app.name}</h3>
-              <p className="text-gray-400 text-xs font-mono mt-1 mb-4">{app.app_id}</p>
+              <h3 className="text-lg font-bold text-slate-900">{app.name}</h3>
+              <p className="text-slate-400 text-xs font-mono mt-1 mb-4">{app.app_id}</p>
               
-              <div className="w-full bg-gray-50 border border-gray-100 rounded-lg p-3 text-sm text-gray-600 flex justify-between items-center">
-                <span>包含 {app.branches_summary.length} 個頻道</span>
-                <span className="text-indigo-600 font-medium flex items-center group-hover:text-indigo-800">管理 <ChevronRight className="w-4 h-4 ml-1"/></span>
+              <div className="w-full bg-slate-50 border border-slate-200/80 rounded-xl p-3 text-xs text-slate-600 flex justify-between items-center">
+                <span className="font-medium">包含 {app.branches_summary.length} 個頻道</span>
+                <span className="text-indigo-600 font-semibold flex items-center group-hover:text-indigo-800">管理 <ChevronRight className="w-4 h-4 ml-1"/></span>
               </div>
             </div>
           ))}

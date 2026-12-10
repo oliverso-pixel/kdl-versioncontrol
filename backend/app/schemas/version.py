@@ -17,6 +17,12 @@ class VersionCreate(VersionBase):
     apk_file_hash: Optional[str] = None
     file_size: Optional[int] = None
 
+class VersionUpdate(BaseModel):
+    force_update: Optional[bool] = None
+    min_supported_version: Optional[int] = None
+    release_notes: Optional[str] = None
+    push_to_devices: bool = False
+
 class VersionCheckRequest(BaseModel):
     app_id: str
     branch: str
