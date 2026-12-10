@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
-from sqlalchemy import func, and_
+from sqlalchemy import func, and_, cast, String
 from datetime import datetime, timedelta
 from typing import Optional
 from ..database import get_db
@@ -66,7 +66,10 @@ async def get_statistics(
         Version.version_name,
         func.count(UpdateLog.id).label('count')
     ).join(
-        UpdateLog, UpdateLog.to_version == func.cast(Version.version_code, func.String)
+        UpdateLog, and_(
+            UpdateLog.application_id == Version.application_id,
+            UpdateLog.to_version == cast(Version.version_code, String(50))
+        )
     ).filter(
         and_(
             UpdateLog.created_at >= start_date,
@@ -132,7 +135,7 @@ async def get_app_statistics(
     ).join(
         UpdateLog, and_(
             UpdateLog.application_id == app.id,
-            UpdateLog.to_version == func.cast(Version.version_code, func.String)
+            UpdateLog.to_version == cast(Version.version_code, String(50))
         )
     ).filter(
         and_(
