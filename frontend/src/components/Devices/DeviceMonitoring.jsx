@@ -303,12 +303,31 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
     } catch (err) {}
   };
 
+  const requestDeviceStatusRefresh = async (androidId) => {
+    if (!androidId) return;
+    try {
+      await api.sendDeviceCommandV2(androidId, {
+        action: 'DC_request_status',
+        task_id: `status_${Date.now()}`,
+        target_app: 'com.kowloondairy.mdmapp',
+      });
+      setTimeout(() => {
+        fetchDevices();
+      }, 1200);
+    } catch {
+      // 離線或舊版 App 不支援時靜默忽略
+    }
+  };
+
   const openDeviceDetails = async (device, initialTab = 'control') => {
     setActiveDeviceTab(initialTab);
     setSelectedInstallVersionCode('');
     setEditingConfigAppId(null);
     setSelectedDevice(device);
     setLoadingDetails(true);
+    if (device.is_online && (!device.reset_ready || !device.can_seal)) {
+      requestDeviceStatusRefresh(device.android_id);
+    }
     try {
       const apps = await api.getDeviceInstalledApps(device.android_id);
       setInstalledApps(apps);
@@ -491,6 +510,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
           target_app: 'com.kowloondairy.mdmapp',
         });
         closeResetPassword();
+        setTimeout(() => fetchDevices(), 1500);
         alert('✅ 已送出取消鎖屏密碼指令。');
       } catch (err) {
         const data = err.response?.data || {};
@@ -516,6 +536,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
         new_password: newLockPassword,
       });
       closeResetPassword();
+      setTimeout(() => fetchDevices(), 1500);
       alert('✅ 指令已送出。設備會立即鎖定，請用新密碼解鎖確認。');
     } catch (err) {
       const data = err.response?.data || {};
@@ -732,19 +753,19 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
     return modelA.localeCompare(modelB, 'zh-Hant');
   });
 
-  const isOnline = selectedDevice?.is_online || false;
+  const liveDevice = allDevices.find(d => d.android_id === selectedDevice?.android_id);
+  const isOnline = Boolean(liveDevice ? liveDevice.is_online : selectedDevice?.is_online);
   const btnDisabledClass = !isOnline ? "opacity-50 cursor-not-allowed filter grayscale" : "hover:-translate-y-0.5 shadow-sm";
 
-    // Reset Ready 取自每 10 秒刷新的清單，而不是開啟 Modal 當下的快照
-  const resetReady = !!allDevices.find(d => d.android_id === selectedDevice?.android_id)?.reset_ready;
+  // Reset Ready 取自每 10 秒刷新的清單，而不是開啟 Modal 當下的快照
+  const resetReady = !!liveDevice?.reset_ready;
   const canResetPassword = isOnline && resetReady && isSuperuser;
   const resetPasswordBlockedReason =
-    !isSuperuser ? '只有超級管理員可以重設密碼' :
+    !isSuperuser ? '只有超級管理員可以設定或重設密碼' :
     !isOnline ? '設備離線中' :
-    !resetReady ? '尚未就緒：請先在設備上用現有密碼解鎖一次（或 App 版本過舊）' : '';
+    !resetReady ? '尚未就緒：請確認裝置已為 Device Owner，且無密碼時請點「立即同步」，已有密碼時需解鎖一次' : '';
 
-      // Current Wi-Fi 與「可否加密送出」同樣取自每 10 秒刷新的清單
-  const liveDevice = allDevices.find(d => d.android_id === selectedDevice?.android_id);
+  // Current Wi-Fi 與「可否加密送出」同樣取自每 10 秒刷新的清單
   const currentWifi = liveDevice?.current_wifi || null;
   const canSeal = !!liveDevice?.can_seal;
   const canSwitchWifi = isOnline && canSeal && isSuperuser;
@@ -1269,23 +1290,34 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                             <span className="text-xs font-semibold">重啟裝置</span>
                           </button>
 
-                          <button
-                            disabled={!canResetPassword}
-                            title={resetPasswordBlockedReason}
-                            onClick={() => {
-                              setLockPasswordMode('set');
-                              setNewLockPassword('');
-                              setConfirmLockPassword('');
-                              setShowResetPassword(true);
-                            }}
-                            className={`bg-purple-50 text-purple-700 hover:bg-purple-100 p-3.5 rounded-2xl flex flex-col items-center justify-center border border-purple-200 transition ${!canResetPassword ? 'opacity-50 cursor-not-allowed filter grayscale' : 'hover:-translate-y-0.5 shadow-sm'}`}
-                          >
-                            <Lock className="w-5 h-5 mb-1.5" />
-                            <span className="text-xs font-semibold">鎖屏密碼管理</span>
-                            {isOnline && resetPasswordBlockedReason && (
-                              <span className="mt-1 text-[10px] leading-tight text-center text-gray-500">{resetPasswordBlockedReason}</span>
+                          <div className="flex flex-col items-stretch">
+                            <button
+                              disabled={!canResetPassword}
+                              title={resetPasswordBlockedReason}
+                              onClick={() => {
+                                setLockPasswordMode('set');
+                                setNewLockPassword('');
+                                setConfirmLockPassword('');
+                                setShowResetPassword(true);
+                              }}
+                              className={`bg-purple-50 text-purple-700 hover:bg-purple-100 p-3.5 rounded-2xl flex flex-col items-center justify-center border border-purple-200 transition ${!canResetPassword ? 'opacity-50 cursor-not-allowed filter grayscale' : 'hover:-translate-y-0.5 shadow-sm'}`}
+                            >
+                              <Lock className="w-5 h-5 mb-1.5" />
+                              <span className="text-xs font-semibold">鎖屏密碼管理</span>
+                              {isOnline && resetPasswordBlockedReason && (
+                                <span className="mt-1 text-[10px] leading-tight text-center text-gray-500">{resetPasswordBlockedReason}</span>
+                              )}
+                            </button>
+                            {isOnline && isSuperuser && !resetReady && (
+                              <button
+                                type="button"
+                                onClick={() => requestDeviceStatusRefresh(selectedDevice.android_id)}
+                                className="mt-1 text-[11px] font-semibold text-indigo-600 hover:text-indigo-800 underline text-center"
+                              >
+                                立即同步鎖屏就緒狀態
+                              </button>
                             )}
-                          </button>
+                          </div>
 
                           <button
                             disabled={!canSwitchWifi}

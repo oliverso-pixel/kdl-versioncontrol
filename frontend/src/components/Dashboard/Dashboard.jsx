@@ -1,9 +1,12 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Package, Smartphone, Activity, BatteryWarning, Building2,
-  RefreshCw, Wifi, ArrowRight, CheckCircle2, WifiOff, Layers, Search, X, ExternalLink
+  RefreshCw, Wifi, ArrowRight, CheckCircle2, WifiOff, Layers, Search, X, ExternalLink,
+  ChevronLeft, ChevronRight
 } from 'lucide-react';
 import api from '../../services/api';
+
+const VERSION_PAGE_SIZE = 2;
 
 const VERSION_CHART_COLORS = [
   '#4f46e5',
@@ -151,6 +154,14 @@ const Dashboard = ({ onNavigate }) => {
   const [drillSearch, setDrillSearch] = useState('');
   const [drillOnlineFilter, setDrillOnlineFilter] = useState('all'); // 'all', 'online', 'offline'
 
+  // 版本分佈 2 組分頁＋左右拖動狀態
+  const [versionPage, setVersionPage] = useState(0);
+  const [dragOffsetX, setDragOffsetX] = useState(0);
+  const [isDragging, setIsDragging] = useState(false);
+  const dragStartXRef = useRef(null);
+  const dragMovedRef = useRef(false);
+  const carouselRef = useRef(null);
+
   const fetchDashboardData = async () => {
     setLoading(true);
     try {
@@ -295,7 +306,59 @@ const Dashboard = ({ onNavigate }) => {
 
   const onlineRate = kpis.activeCount > 0 ? Math.round((kpis.onlineCount / kpis.activeCount) * 100) : 0;
 
+  const versionPages = useMemo(() => {
+    const pages = [];
+    for (let i = 0; i < appVersionDist.length; i += VERSION_PAGE_SIZE) {
+      pages.push(appVersionDist.slice(i, i + VERSION_PAGE_SIZE));
+    }
+    return pages;
+  }, [appVersionDist]);
+
+  useEffect(() => {
+    if (versionPage >= versionPages.length && versionPages.length > 0) {
+      setVersionPage(versionPages.length - 1);
+    } else if (versionPages.length === 0 && versionPage !== 0) {
+      setVersionPage(0);
+    }
+  }, [versionPages.length, versionPage]);
+
+  const handleVersionPointerDown = (e) => {
+    if (versionPages.length <= 1) return;
+    if (e.button !== undefined && e.button !== 0) return;
+    dragStartXRef.current = e.clientX;
+    dragMovedRef.current = false;
+    setIsDragging(false);
+  };
+
+  const handleVersionPointerMove = (e) => {
+    if (dragStartXRef.current === null || versionPages.length <= 1) return;
+    const dx = e.clientX - dragStartXRef.current;
+    if (!dragMovedRef.current && Math.abs(dx) < 8) return;
+    dragMovedRef.current = true;
+    setIsDragging(true);
+    const atStart = versionPage === 0 && dx > 0;
+    const atEnd = versionPage === versionPages.length - 1 && dx < 0;
+    setDragOffsetX(atStart || atEnd ? dx * 0.28 : dx);
+  };
+
+  const finishVersionDrag = () => {
+    if (dragStartXRef.current === null) return;
+    const dx = dragOffsetX;
+    if (dx <= -60 && versionPage < versionPages.length - 1) {
+      setVersionPage((p) => p + 1);
+    } else if (dx >= 60 && versionPage > 0) {
+      setVersionPage((p) => p - 1);
+    }
+    dragStartXRef.current = null;
+    setDragOffsetX(0);
+    setIsDragging(false);
+    setTimeout(() => {
+      dragMovedRef.current = false;
+    }, 50);
+  };
+
   const openVersionDrillDown = (appItem, verItem) => {
+    if (dragMovedRef.current) return;
     setDrillSearch('');
     setDrillOnlineFilter('all');
     setVersionDrillModal({ app: appItem, version: verItem });
@@ -400,15 +463,43 @@ const Dashboard = ({ onNavigate }) => {
               <p className="text-xs text-slate-500">統計啟用中裝置目前回報的各 App 版本比例；點擊任一版本列即可查詢對應裝置。</p>
             </div>
           </div>
-          {onNavigate && (
-            <button
-              type="button"
-              onClick={() => onNavigate('store')}
-              className="text-xs font-semibold text-indigo-600 hover:text-indigo-800 inline-flex items-center gap-1"
-            >
-              管理版本發布 <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {versionPages.length > 1 && (
+              <div className="flex items-center gap-1.5 mr-1">
+                <span className="hidden sm:inline text-[11px] text-slate-400">可左右拖動切換 · </span>
+                <span className="text-xs font-semibold text-slate-600 font-mono">
+                  第 {versionPage + 1} / {versionPages.length} 頁
+                </span>
+                <button
+                  type="button"
+                  disabled={versionPage <= 0}
+                  onClick={() => setVersionPage((p) => Math.max(0, p - 1))}
+                  className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 disabled:opacity-35 disabled:cursor-not-allowed transition"
+                  title="上一頁"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  disabled={versionPage >= versionPages.length - 1}
+                  onClick={() => setVersionPage((p) => Math.min(versionPages.length - 1, p + 1))}
+                  className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 disabled:opacity-35 disabled:cursor-not-allowed transition"
+                  title="下一頁"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+            {onNavigate && (
+              <button
+                type="button"
+                onClick={() => onNavigate('store')}
+                className="text-xs font-semibold text-indigo-600 hover:text-indigo-800 inline-flex items-center gap-1"
+              >
+                管理版本發布 <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
         </div>
 
         {appVersionDist.length === 0 ? (
@@ -416,8 +507,30 @@ const Dashboard = ({ onNavigate }) => {
             尚無裝置回報已安裝應用程式紀錄
           </div>
         ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            {appVersionDist.map((appItem) => (
+          <div className="space-y-3">
+            <div
+              ref={carouselRef}
+              onPointerDown={handleVersionPointerDown}
+              onPointerMove={handleVersionPointerMove}
+              onPointerUp={finishVersionDrag}
+              onPointerCancel={finishVersionDrag}
+              onPointerLeave={finishVersionDrag}
+              className={`overflow-hidden select-none touch-pan-y ${
+                versionPages.length > 1 ? 'cursor-grab active:cursor-grabbing' : ''
+              }`}
+            >
+              <div
+                className={`flex ${isDragging ? '' : 'transition-transform duration-300 ease-out'}`}
+                style={{
+                  transform: `translate3d(calc(-${versionPage * 100}% + ${dragOffsetX}px), 0, 0)`,
+                }}
+              >
+                {versionPages.map((pageItems, pageIdx) => (
+                  <div
+                    key={pageIdx}
+                    className="w-full shrink-0 grid grid-cols-1 lg:grid-cols-2 gap-4"
+                  >
+                    {pageItems.map((appItem) => (
               <div key={appItem.app_id} className="rounded-2xl border border-slate-200 bg-slate-50/60 p-4 space-y-3">
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
@@ -484,7 +597,29 @@ const Dashboard = ({ onNavigate }) => {
                   </div>
                 </div>
               </div>
-            ))}
+                    ))}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {versionPages.length > 1 && (
+              <div className="flex items-center justify-center gap-1.5 pt-1">
+                {versionPages.map((_, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => setVersionPage(idx)}
+                    className={`h-2 rounded-full transition-all ${
+                      idx === versionPage
+                        ? 'w-6 bg-indigo-600'
+                        : 'w-2 bg-slate-300 hover:bg-slate-400'
+                    }`}
+                    title={`切換至第 ${idx + 1} 頁`}
+                  />
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>
