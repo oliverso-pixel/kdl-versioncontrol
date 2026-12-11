@@ -13,6 +13,11 @@ import StoreManagement from './components/Store/StoreManagement';
 import UserManagement from './components/User/UserManagement';
 import DepartmentManagement from './components/Departments/DepartmentManagement';
 import NotificationCenter from './components/Notifications/NotificationCenter';
+import {
+  WebNotificationProvider,
+  WebNotificationBell,
+  WebNotificationMarqueeBar,
+} from './components/Notifications/WebNotificationOverlay';
 import AutoLogoutProvider from './components/AutoLogoutProvider';
 import AuthUser from './models/AuthUser';
 import api from './services/api';
@@ -225,8 +230,11 @@ function MainLayout({ setIsAuthenticated }) {
                 {apiMeta.env === 'dev' ? 'DEV 測試環境' : 'PRO 正式環境'}
               </span>
             )}
+            <WebNotificationBell />
           </div>
         </header>
+
+        <WebNotificationMarqueeBar />
 
         <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
           <div className="max-w-[1600px] mx-auto">
@@ -295,10 +303,12 @@ function App() {
           element={
             isAuthenticated ? (
               <AutoLogoutProvider>
-                <MainLayout
-                  key={authStateTick}
-                  setIsAuthenticated={setIsAuthenticated}
-                />
+                <WebNotificationProvider>
+                  <MainLayout
+                    key={authStateTick}
+                    setIsAuthenticated={setIsAuthenticated}
+                  />
+                </WebNotificationProvider>
               </AutoLogoutProvider>
             ) : (
               <Navigate to="/login" replace />

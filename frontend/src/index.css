@@ -165,3 +165,31 @@ code {
 .map-container-styled {
   @apply rounded-2xl overflow-hidden relative z-0 border border-gray-100;
 }
+
+.mdm-marquee-container {
+  overflow: hidden;
+  position: relative;
+  width: 100%;
+}
+
+.mdm-marquee-track {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5rem;
+  white-space: nowrap;
+  padding-left: 100%;
+  animation: mdm-marquee-scroll 26s linear infinite;
+}
+
+.mdm-marquee-container:hover .mdm-marquee-track {
+  animation-play-state: paused;
+}
+
+@keyframes mdm-marquee-scroll {
+  0% {
+    transform: translateX(0);
+  }
+  100% {
+    transform: translateX(-100%);
+  }
+}

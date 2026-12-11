@@ -88,6 +88,28 @@ try:
             ))
             conn.commit()
             logger.info("✅ Added index device_location_history.idx_dlh_device_time")
+
+        if not conn.execute(text("SHOW COLUMNS FROM mdm_notifications LIKE 'channels'")).first():
+            conn.execute(text("ALTER TABLE mdm_notifications ADD COLUMN channels VARCHAR(30) NOT NULL DEFAULT 'both'"))
+            conn.commit()
+        if not conn.execute(text("SHOW COLUMNS FROM mdm_notifications LIKE 'effective_start_at'")).first():
+            conn.execute(text("ALTER TABLE mdm_notifications ADD COLUMN effective_start_at DATETIME NULL"))
+            conn.commit()
+        if not conn.execute(text("SHOW COLUMNS FROM mdm_notifications LIKE 'effective_end_at'")).first():
+            conn.execute(text("ALTER TABLE mdm_notifications ADD COLUMN effective_end_at DATETIME NULL"))
+            conn.commit()
+        if not conn.execute(text("SHOW COLUMNS FROM mdm_notifications LIKE 'is_revoked'")).first():
+            conn.execute(text("ALTER TABLE mdm_notifications ADD COLUMN is_revoked TINYINT(1) NOT NULL DEFAULT 0"))
+            conn.commit()
+        if not conn.execute(text("SHOW COLUMNS FROM mdm_notifications LIKE 'revoked_at'")).first():
+            conn.execute(text("ALTER TABLE mdm_notifications ADD COLUMN revoked_at DATETIME NULL"))
+            conn.commit()
+        if not conn.execute(text("SHOW COLUMNS FROM mdm_notifications LIKE 'revoked_by'")).first():
+            conn.execute(text("ALTER TABLE mdm_notifications ADD COLUMN revoked_by VARCHAR(100) NULL"))
+            conn.commit()
+        if not conn.execute(text("SHOW COLUMNS FROM mdm_notification_deliveries LIKE 'acknowledged_at'")).first():
+            conn.execute(text("ALTER TABLE mdm_notification_deliveries ADD COLUMN acknowledged_at DATETIME NULL"))
+            conn.commit()
 except Exception as e:
     logger.warning(f"⚠️ Could not auto-ensure schema migrations: {e}")
 

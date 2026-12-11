@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import {
   Bell, Send, Users, Building2, Smartphone, Globe,
   RefreshCw, Search, CheckCircle2, Clock, AlertTriangle,
-  X, Eye, UserCheck, Inbox
+  X, Eye, UserCheck, Inbox, Ban, CalendarClock, MonitorSmartphone
 } from 'lucide-react';
 import api from '../../services/api';
 
@@ -13,22 +13,34 @@ const PRIORITY_META = {
     btnClass: 'border-indigo-500 bg-indigo-50 text-indigo-700',
   },
   high: {
-    label: '重要通知',
+    label: '重要 (跑馬燈)',
     badgeClass: 'bg-amber-50 text-amber-700 border-amber-200',
     btnClass: 'border-amber-500 bg-amber-50 text-amber-800',
   },
   urgent: {
-    label: '緊急警報',
+    label: '緊急廣播',
     badgeClass: 'bg-rose-50 text-rose-700 border-rose-200',
     btnClass: 'border-rose-500 bg-rose-50 text-rose-800',
   },
 };
 
+const CHANNEL_OPTIONS = [
+  { key: 'both', label: 'App + Web 同步' },
+  { key: 'app', label: '僅平板 MDMApp' },
+  { key: 'web', label: '僅 Web 控制台' },
+];
+
+const CHANNEL_LABELS = {
+  both: 'App + Web',
+  app: '僅 App',
+  web: '僅 Web',
+};
+
 const TARGET_TYPE_OPTIONS = [
-  { key: 'all', label: '全部裝置', desc: '推送至所有啟用中的設備', icon: Globe },
-  { key: 'devices', label: '指定裝置', desc: '勾選一台或多台目標設備', icon: Smartphone },
-  { key: 'department', label: '指定部門', desc: '依設備所屬部門批次推送', icon: Building2 },
-  { key: 'user', label: '指定用戶', desc: '發送至該帳號名下綁定設備', icon: UserCheck },
+  { key: 'all', label: '全部裝置 / 全體', desc: '推送至所有啟用中裝置或全體 Web 用戶', icon: Globe },
+  { key: 'devices', label: '指定裝置', desc: '勾選一台或多台目標平板裝置', icon: Smartphone },
+  { key: 'department', label: '指定部門', desc: '依部門批次推送至所屬裝置／帳號', icon: Building2 },
+  { key: 'user', label: '指定用戶', desc: '發送至指定帳號及其名下綁定裝置', icon: UserCheck },
 ];
 
 const DELIVERY_STATUS_META = {
@@ -48,8 +60,28 @@ const formatLocalTime = (isoStr) => {
     day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
-    second: '2-digit',
   });
+};
+
+const toHktIso = (localDtValue) => {
+  if (!localDtValue) return null;
+  return localDtValue.length === 16 ? `${localDtValue}:00+08:00` : `${localDtValue}+08:00`;
+};
+
+const getLifecycleBadge = (item) => {
+  if (item.is_revoked) {
+    return { label: '已撤回', cls: 'bg-slate-200 text-slate-700 border-slate-300', canRevoke: false };
+  }
+  const now = Date.now();
+  const startMs = item.effective_start_at ? new Date(item.effective_start_at).getTime() : 0;
+  const endMs = item.effective_end_at ? new Date(item.effective_end_at).getTime() : null;
+  if (endMs && now >= endMs) {
+    return { label: '已過期', cls: 'bg-slate-100 text-slate-500 border-slate-200', canRevoke: false };
+  }
+  if (startMs && now < startMs) {
+    return { label: '預約中', cls: 'bg-violet-50 text-violet-700 border-violet-200', canRevoke: true };
+  }
+  return { label: '生效中', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200', canRevoke: true };
 };
 
 export default function NotificationCenter() {
@@ -61,6 +93,7 @@ export default function NotificationCenter() {
   const [loadingHistory, setLoadingHistory] = useState(false);
 
   // Form state
+  const [channels, setChannels] = useState('both');
   const [targetType, setTargetType] = useState('all');
   const [selectedDeviceIds, setSelectedDeviceIds] = useState([]);
   const [deviceSearch, setDeviceSearch] = useState('');
@@ -70,13 +103,21 @@ export default function NotificationCenter() {
   const [priority, setPriority] = useState('normal');
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
+
+  // Effective window state
+  const [startMode, setStartMode] = useState('now'); // 'now' | 'scheduled'
+  const [effectiveStartInput, setEffectiveStartInput] = useState('');
+  const [endMode, setEndMode] = useState('duration'); // 'duration' | 'datetime'
   const [expiresInHours, setExpiresInHours] = useState(24);
+  const [effectiveEndInput, setEffectiveEndInput] = useState('');
+
   const [sending, setSending] = useState(false);
-  const [feedback, setFeedback] = useState(null); // { type: 'success'|'error', text: string }
+  const [revokingId, setRevokingId] = useState(null);
+  const [feedback, setFeedback] = useState(null);
 
   // History & Detail modal state
   const [historyFilter, setHistoryFilter] = useState('');
-  const [detailModal, setDetailModal] = useState(null); // { notification, deliveries }
+  const [detailModal, setDetailModal] = useState(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
 
   const activeDevices = useMemo(
@@ -136,6 +177,13 @@ export default function NotificationCenter() {
   useEffect(() => {
     loadNotifications(historyFilter);
   }, [historyFilter]);
+
+  const handleChannelChange = (nextChannel) => {
+    setChannels(nextChannel);
+    if (nextChannel === 'web' && targetType === 'devices') {
+      setTargetType('all');
+    }
+  };
 
   const deptDeviceCounts = useMemo(() => {
     const counts = {};
@@ -224,8 +272,16 @@ export default function NotificationCenter() {
       setFeedback({ type: 'error', text: '請選擇目標用戶' });
       return;
     }
-    if (resolvedPreviewTargets.length === 0) {
+    if (channels !== 'web' && resolvedPreviewTargets.length === 0) {
       setFeedback({ type: 'error', text: '此目標範圍內目前沒有可接收推送的啟用裝置' });
+      return;
+    }
+    if (startMode === 'scheduled' && !effectiveStartInput) {
+      setFeedback({ type: 'error', text: '請選擇預約開始生效日期時間' });
+      return;
+    }
+    if (endMode === 'datetime' && !effectiveEndInput) {
+      setFeedback({ type: 'error', text: '請選擇結束失效日期時間' });
       return;
     }
 
@@ -235,24 +291,45 @@ export default function NotificationCenter() {
         title: title.trim(),
         body: body.trim(),
         priority,
+        channels,
         target_type: targetType,
         device_ids: targetType === 'devices' ? selectedDeviceIds : undefined,
         department_code: targetType === 'department' ? selectedDeptCode : undefined,
         user_id: targetType === 'user' ? Number(selectedUserId) : undefined,
         expires_in_hours: Number(expiresInHours),
+        effective_start_at: startMode === 'scheduled' ? toHktIso(effectiveStartInput) : undefined,
+        effective_end_at: endMode === 'datetime' ? toHktIso(effectiveEndInput) : undefined,
       };
       const res = await api.sendNotification(payload);
+      const appSummary = channels === 'web'
+        ? '僅於 Web 顯示'
+        : `共 ${res.total_targets} 台（即時發送 ${res.sent_online} 台，離線排隊 ${res.queued_offline} 台）`;
       setFeedback({
         type: 'success',
-        text: `已建立推送「${res.target_label}」：共 ${res.total_targets} 台（即時發送 ${res.sent_online} 台，離線排隊 ${res.queued_offline} 台）`,
+        text: `已建立通知「${res.target_label}」[${CHANNEL_LABELS[channels]}]：${appSummary}`,
       });
       setTitle('');
       setBody('');
       await loadNotifications(historyFilter);
+      window.dispatchEvent(new Event('mdm-notifications-updated'));
     } catch (err) {
       setFeedback({ type: 'error', text: err.message || '推送失敗，請稍後再試' });
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleRevoke = async (notiId) => {
+    if (!window.confirm('確定要立即撤回／下架這則通知嗎？Web 端與平板端將即時停止顯示該通知。')) return;
+    setRevokingId(notiId);
+    try {
+      await api.revokeNotification(notiId);
+      await loadNotifications(historyFilter);
+      window.dispatchEvent(new Event('mdm-notifications-updated'));
+    } catch (err) {
+      alert('撤回失敗：' + (err.message || '伺服器錯誤'));
+    } finally {
+      setRevokingId(null);
     }
   };
 
@@ -282,7 +359,7 @@ export default function NotificationCenter() {
               </div>
               <div>
                 <h2 className="text-base font-bold text-slate-900">發送推播通知</h2>
-                <p className="text-xs text-slate-500">裝置收到後會立即於系統通知列彈出提示</p>
+                <p className="text-xs text-slate-500">重要顯示跑馬燈、緊急觸發確認廣播，支援預約與撤回</p>
               </div>
             </div>
             <button
@@ -318,20 +395,48 @@ export default function NotificationCenter() {
           )}
 
           <form onSubmit={handleSubmit} className="space-y-4">
+            {/* Display Channels */}
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5 flex items-center gap-1.5">
+                <MonitorSmartphone className="w-3.5 h-3.5 text-indigo-600" />
+                顯示渠道
+              </label>
+              <div className="grid grid-cols-3 gap-2">
+                {CHANNEL_OPTIONS.map((ch) => (
+                  <button
+                    key={ch.key}
+                    type="button"
+                    onClick={() => handleChannelChange(ch.key)}
+                    className={`py-2 px-2.5 rounded-xl text-xs font-semibold border transition ${
+                      channels === ch.key
+                        ? 'border-indigo-500 bg-indigo-50 text-indigo-700 ring-1 ring-indigo-500/20'
+                        : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    {ch.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             {/* Target Type Cards */}
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-2">推送目標範圍</label>
               <div className="grid grid-cols-2 gap-2.5">
                 {TARGET_TYPE_OPTIONS.map((opt) => {
                   const Icon = opt.icon;
+                  const disabled = channels === 'web' && opt.key === 'devices';
                   const active = targetType === opt.key;
                   return (
                     <button
                       key={opt.key}
                       type="button"
+                      disabled={disabled}
                       onClick={() => setTargetType(opt.key)}
                       className={`text-left p-3 rounded-xl border transition ${
-                        active
+                        disabled
+                          ? 'opacity-45 cursor-not-allowed bg-slate-50 border-slate-200'
+                          : active
                           ? 'border-indigo-500 bg-indigo-50/70 ring-1 ring-indigo-500/30'
                           : 'border-slate-200 hover:border-slate-300 hover:bg-slate-50'
                       }`}
@@ -471,49 +576,138 @@ export default function NotificationCenter() {
             <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-slate-900 text-slate-100 text-xs">
               <span className="flex items-center gap-1.5 font-medium">
                 <Users className="w-3.5 h-3.5 text-indigo-400" />
-                預計推送目標：{resolvedPreviewTargets.length} 台
+                {channels === 'web'
+                  ? 'Web 端生效中用戶可見（不推送裝置）'
+                  : `預計推送裝置：${resolvedPreviewTargets.length} 台`}
               </span>
-              <div className="flex items-center gap-2 text-[11px]">
-                <span className="text-emerald-300">即時在線 {previewOnlineCount} 台</span>
-                <span className="text-slate-500">|</span>
-                <span className="text-amber-300">離線排隊 {previewOfflineCount} 台</span>
-              </div>
+              {channels !== 'web' && (
+                <div className="flex items-center gap-2 text-[11px]">
+                  <span className="text-emerald-300">即時在線 {previewOnlineCount} 台</span>
+                  <span className="text-slate-500">|</span>
+                  <span className="text-amber-300">離線排隊 {previewOfflineCount} 台</span>
+                </div>
+              )}
             </div>
 
-            {/* Priority & Expiry */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">優先級</label>
-                <div className="grid grid-cols-3 gap-1.5">
-                  {Object.entries(PRIORITY_META).map(([k, meta]) => (
+            {/* Priority */}
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">優先級與顯示方式</label>
+              <div className="grid grid-cols-3 gap-1.5">
+                {Object.entries(PRIORITY_META).map(([k, meta]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => setPriority(k)}
+                    className={`py-2 px-2 rounded-xl text-xs font-semibold border transition ${
+                      priority === k
+                        ? meta.btnClass
+                        : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    {meta.label}
+                  </button>
+                ))}
+              </div>
+              <p className="text-[11px] text-slate-500 mt-1">
+                {priority === 'high'
+                  ? '「重要」將於 Web 頁頂及 MDMApp 頂部以跑馬燈持續輪播顯示。'
+                  : priority === 'urgent'
+                  ? '「緊急」將彈出不可略過的緊急廣播確認視窗，並記錄人員確認時間。'
+                  : '「一般」於系統通知列及訊息中心提示。'}
+              </p>
+            </div>
+
+            {/* Effective Start & End Time Window */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-3">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                <CalendarClock className="w-4 h-4 text-indigo-600" />
+                生效時間設定（香港時間 HKT）
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">開始時間</label>
+                  <div className="flex gap-1.5 mb-1.5">
                     <button
-                      key={k}
                       type="button"
-                      onClick={() => setPriority(k)}
-                      className={`py-2 px-2 rounded-xl text-xs font-semibold border transition ${
-                        priority === k
-                          ? meta.btnClass
-                          : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                      onClick={() => setStartMode('now')}
+                      className={`flex-1 py-1.5 rounded-lg text-[11px] font-semibold border ${
+                        startMode === 'now'
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : 'bg-white text-slate-600 border-slate-200'
                       }`}
                     >
-                      {meta.label.replace('通知', '').replace('警報', '')}
+                      立即生效
                     </button>
-                  ))}
+                    <button
+                      type="button"
+                      onClick={() => setStartMode('scheduled')}
+                      className={`flex-1 py-1.5 rounded-lg text-[11px] font-semibold border ${
+                        startMode === 'scheduled'
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : 'bg-white text-slate-600 border-slate-200'
+                      }`}
+                    >
+                      預約開始
+                    </button>
+                  </div>
+                  {startMode === 'scheduled' && (
+                    <input
+                      type="datetime-local"
+                      value={effectiveStartInput}
+                      onChange={(e) => setEffectiveStartInput(e.target.value)}
+                      className="form-input text-xs"
+                    />
+                  )}
                 </div>
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">離線保留效期</label>
-                <select
-                  className="form-select"
-                  value={expiresInHours}
-                  onChange={(e) => setExpiresInHours(Number(e.target.value))}
-                >
-                  <option value={1}>1 小時</option>
-                  <option value={6}>6 小時</option>
-                  <option value={24}>24 小時（預設）</option>
-                  <option value={72}>3 天 (72 小時)</option>
-                  <option value={168}>7 天 (168 小時)</option>
-                </select>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">結束／失效時間</label>
+                  <div className="flex gap-1.5 mb-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setEndMode('duration')}
+                      className={`flex-1 py-1.5 rounded-lg text-[11px] font-semibold border ${
+                        endMode === 'duration'
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : 'bg-white text-slate-600 border-slate-200'
+                      }`}
+                    >
+                      持續時長
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEndMode('datetime')}
+                      className={`flex-1 py-1.5 rounded-lg text-[11px] font-semibold border ${
+                        endMode === 'datetime'
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : 'bg-white text-slate-600 border-slate-200'
+                      }`}
+                    >
+                      指定時間
+                    </button>
+                  </div>
+                  {endMode === 'duration' ? (
+                    <select
+                      className="form-select text-xs"
+                      value={expiresInHours}
+                      onChange={(e) => setExpiresInHours(Number(e.target.value))}
+                    >
+                      <option value={1}>1 小時</option>
+                      <option value={6}>6 小時</option>
+                      <option value={24}>24 小時（預設）</option>
+                      <option value={72}>3 天 (72 小時)</option>
+                      <option value={168}>7 天 (168 小時)</option>
+                    </select>
+                  ) : (
+                    <input
+                      type="datetime-local"
+                      value={effectiveEndInput}
+                      onChange={(e) => setEffectiveEndInput(e.target.value)}
+                      className="form-input text-xs"
+                    />
+                  )}
+                </div>
               </div>
             </div>
 
@@ -536,7 +730,7 @@ export default function NotificationCenter() {
                 maxLength={2000}
                 value={body}
                 onChange={(e) => setBody(e.target.value)}
-                placeholder="輸入要顯示在平板 Notification 與 MDMApp 收件匣的完整訊息..."
+                placeholder="輸入要顯示在平板、跑馬燈或緊急廣播的完整訊息..."
                 className="form-input"
               />
               <div className="text-right text-[11px] text-slate-400 mt-1">{body.length} / 2000</div>
@@ -548,7 +742,7 @@ export default function NotificationCenter() {
               className="w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-sm font-semibold flex items-center justify-center gap-2 shadow-sm transition"
             >
               <Send className="w-4 h-4" />
-              {sending ? '正在推送通知...' : '立即發送通知'}
+              {sending ? '正在建立推播...' : (startMode === 'scheduled' ? '排程發送通知' : '立即發送通知')}
             </button>
           </form>
         </div>
@@ -562,7 +756,7 @@ export default function NotificationCenter() {
               </div>
               <div>
                 <h2 className="text-base font-bold text-slate-900">推播歷史與送達追蹤</h2>
-                <p className="text-xs text-slate-500">離線裝置上線後將自動補發並回報送達確認</p>
+                <p className="text-xs text-slate-500">管理生效時間、查看送達確認或手動撤回下架</p>
               </div>
             </div>
             <button
@@ -601,6 +795,8 @@ export default function NotificationCenter() {
           <div className="space-y-3">
             {notifications.map((item) => {
               const pMeta = PRIORITY_META[item.priority] || PRIORITY_META.normal;
+              const lifecycle = getLifecycleBadge(item);
+              const chLabel = CHANNEL_LABELS[item.channels] || 'App + Web';
               return (
                 <div
                   key={item.id}
@@ -608,9 +804,15 @@ export default function NotificationCenter() {
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="space-y-1 min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${pMeta.badgeClass}`}>
                           {pMeta.label}
+                        </span>
+                        <span className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${lifecycle.cls}`}>
+                          {lifecycle.label}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">
+                          {chLabel}
                         </span>
                         <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
                           {item.target_label || item.target_type}
@@ -618,26 +820,65 @@ export default function NotificationCenter() {
                       </div>
                       <h3 className="text-sm font-bold text-slate-900">{item.title}</h3>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => openDeliveryDetails(item.id)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:text-indigo-600 hover:border-indigo-300 transition shrink-0"
-                    >
-                      <Eye className="w-3.5 h-3.5" />
-                      查看明細
-                    </button>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {lifecycle.canRevoke && (
+                        <button
+                          type="button"
+                          disabled={revokingId === item.id}
+                          onClick={() => handleRevoke(item.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50 transition"
+                        >
+                          <Ban className="w-3.5 h-3.5" />
+                          {revokingId === item.id ? '撤回中...' : '撤回下架'}
+                        </button>
+                      )}
+                      {item.channels !== 'web' && (
+                        <button
+                          type="button"
+                          onClick={() => openDeliveryDetails(item.id)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:text-indigo-600 hover:border-indigo-300 transition"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          查看明細
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   <p className="text-xs text-slate-600 whitespace-pre-wrap break-words bg-white rounded-xl p-3 border border-slate-200/70">
                     {item.body}
                   </p>
 
+                  <div className="text-[11px] text-slate-500 flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      生效視窗：{formatLocalTime(item.effective_start_at || item.created_at)} ~ {formatLocalTime(item.effective_end_at)}
+                    </span>
+                    {item.is_revoked && item.revoked_at && (
+                      <span className="text-rose-600 font-medium">
+                        於 {formatLocalTime(item.revoked_at)} 由 {item.revoked_by || 'admin'} 撤回
+                      </span>
+                    )}
+                  </div>
+
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
-                        <CheckCircle2 className="w-3 h-3" />
-                        已送達 {item.delivered_count} / {item.total_targets}
-                      </span>
+                      {item.channels !== 'web' && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
+                          <CheckCircle2 className="w-3 h-3" />
+                          App 已送達 {item.delivered_count} / {item.total_targets}
+                        </span>
+                      )}
+                      {item.acknowledged_count > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-violet-50 text-violet-700 border border-violet-200 font-semibold">
+                          平板已閱 {item.acknowledged_count}
+                        </span>
+                      )}
+                      {item.channels !== 'app' && (
+                        <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">
+                          Web 已閱 {item.web_ack_count || 0}
+                        </span>
+                      )}
                       {item.sent_count > 0 && (
                         <span className="px-2 py-0.5 rounded-full bg-sky-50 text-sky-700 border border-sky-200 font-semibold">
                           待確認 {item.sent_count}
@@ -675,7 +916,7 @@ export default function NotificationCenter() {
       {/* Delivery Details Modal */}
       {detailModal && (
         <div className="fixed z-30 inset-0 overflow-y-auto bg-slate-950/50 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-3xl w-full shadow-2xl border border-slate-200 overflow-hidden">
+          <div className="bg-white rounded-2xl max-w-4xl w-full shadow-2xl border border-slate-200 overflow-hidden">
             <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between gap-4">
               <div className="min-w-0">
                 <h3 className="text-base font-bold truncate">
@@ -707,7 +948,7 @@ export default function NotificationCenter() {
                         <th className="py-2.5 px-3 font-semibold">設備</th>
                         <th className="py-2.5 px-3 font-semibold">部門 / 用戶</th>
                         <th className="py-2.5 px-3 font-semibold">送達狀態</th>
-                        <th className="py-2.5 px-3 font-semibold">派送 / 送達時間</th>
+                        <th className="py-2.5 px-3 font-semibold">派送 / 送達 / 已閱時間</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -738,6 +979,11 @@ export default function NotificationCenter() {
                             <td className="py-2.5 px-3 text-[11px] text-slate-500 space-y-0.5">
                               <div>派送：{formatLocalTime(row.sent_at)}</div>
                               <div>送達：{formatLocalTime(row.delivered_at)}</div>
+                              {row.acknowledged_at && (
+                                <div className="text-violet-700 font-semibold">
+                                  已閱：{formatLocalTime(row.acknowledged_at)}
+                                </div>
+                              )}
                             </td>
                           </tr>
                         );

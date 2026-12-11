@@ -9,13 +9,16 @@ from datetime import datetime, time, date, timedelta
 from ...database import get_db, get_mssql_db
 from ...config import settings
 from ...core.security import verify_token, verify_api_key
-from ...core.utils import get_hkt_now, hkt_naive_now, hkt_naive_to_epoch_ms, hkt_naive_to_iso
+from ...core.utils import (
+    get_hkt_now, hkt_naive_now, hkt_naive_to_epoch_ms,
+    hkt_naive_to_iso, parse_scheduled_at_hkt,
+)
 from ...core.redis_manager import redis_manager
 from ...core.geocoder import reverse_geocode_zh
 from ...core.device_commands import CommandRejected, SUPERUSER_ONLY_ACTIONS, prepare_admin_command
 from ...models import (
     Device, Application, Branch, Version, SystemSetting,
-    UpdateLog, AdminUser, MdmNotification, MdmNotificationDelivery,
+    UpdateLog, AdminUser, MdmNotification, MdmNotificationDelivery, MdmNotificationWebAck,
 )
 from ...models.department import Department
 import json
@@ -1069,6 +1072,14 @@ async def device_websocket(
                                         "t_id": task_id,
                                         "err": str(result_data.get("message") or "notification_failed"),
                                     })
+                            elif action == "DC_notification_ack" and status == "completed":
+                                db.execute(text("""
+                                    UPDATE mdm_notification_deliveries
+                                    SET acknowledged_at = COALESCE(acknowledged_at, NOW()),
+                                        status = 'delivered',
+                                        delivered_at = COALESCE(delivered_at, NOW())
+                                    WHERE task_id = :t_id
+                                """), {"t_id": task_id})
                         db.commit()
                         logger.info(f"📝 [MDM WS 指令回報] 設備 {android_id} | 任務 {task_id} ({action}) | 狀態: {status}")
                         
@@ -2163,11 +2174,14 @@ class SendNotificationRequest(BaseModel):
     title: str
     body: str
     priority: str = "normal"  # normal | high | urgent
+    channels: str = "both"  # both | app | web
     target_type: str  # all | devices | department | user
     device_ids: Optional[List[str]] = None
     department_code: Optional[str] = None
     user_id: Optional[int] = None
     expires_in_hours: int = 24
+    effective_start_at: Optional[str] = None
+    effective_end_at: Optional[str] = None
 
 
 @router.post("/admin/notifications/send")
@@ -2176,7 +2190,7 @@ async def send_mdm_notification(
     db: Session = Depends(get_db),
     token_payload: dict = Depends(verify_token)
 ):
-    """推送訊息通知到全部裝置、指定裝置、某部門或某用戶名下裝置（支援離線佇列與送達回報）。"""
+    """推送訊息通知到 App 與/或 Web（支援全部裝置、指定裝置、某部門或某用戶、生效日期時間與即時撤回）。"""
     title = (req.title or "").strip()
     body = (req.body or "").strip()
     if not title or len(title) > 200:
@@ -2188,21 +2202,47 @@ async def send_mdm_notification(
     if priority not in ("normal", "high", "urgent"):
         raise HTTPException(status_code=422, detail="無效的通知優先級")
 
+    channels = (req.channels or "both").strip().lower()
+    if channels not in ("both", "app", "web"):
+        raise HTTPException(status_code=422, detail="無效的顯示渠道 (both / app / web)")
+
     target_type = (req.target_type or "").strip().lower()
     if target_type not in ("all", "devices", "department", "user"):
         raise HTTPException(status_code=422, detail="無效的推送目標類型")
 
+    if channels == "web" and target_type == "devices":
+        raise HTTPException(status_code=422, detail="僅顯示於 Web 時不可選擇「指定裝置」")
+
     expires_in_hours = max(1, min(int(req.expires_in_hours or 24), 168))
-    expires_in_seconds = expires_in_hours * 3600
+    now_naive = hkt_naive_now()
+
+    try:
+        eff_start = parse_scheduled_at_hkt(req.effective_start_at)
+        eff_end = parse_scheduled_at_hkt(req.effective_end_at)
+    except Exception:
+        raise HTTPException(status_code=422, detail="生效時間格式無效，請使用標準 ISO 日期時間")
+
+    if eff_start is None:
+        eff_start = now_naive
+    if eff_end is None:
+        eff_end = eff_start + timedelta(hours=expires_in_hours)
+    if eff_end <= eff_start:
+        raise HTTPException(status_code=422, detail="結束生效時間必須晚於開始生效時間")
+    if eff_end <= now_naive:
+        raise HTTPException(status_code=422, detail="結束生效時間必須晚於目前時間")
+
+    expires_in_seconds = max(60, int((eff_end - now_naive).total_seconds()))
     sender_username = str(token_payload.get("sub") or token_payload.get("username") or "admin")
 
     target_value = None
     target_label = None
     targets: List[Device] = []
+    send_to_app = channels in ("both", "app")
 
     if target_type == "all":
-        targets = db.query(Device).filter(Device.is_active == True).all()
-        target_label = "全部啟用裝置"
+        target_label = "全部啟用裝置" if send_to_app else "全部 Web 用戶與裝置範圍"
+        if send_to_app:
+            targets = db.query(Device).filter(Device.is_active == True).all()
     elif target_type == "devices":
         raw_ids = [str(x).strip() for x in (req.device_ids or []) if str(x).strip()]
         unique_ids = list(dict.fromkeys(raw_ids))
@@ -2225,48 +2265,55 @@ async def send_mdm_notification(
         dept = db.query(Department).filter(Department.dept_code == dept_code).first()
         if not dept:
             raise HTTPException(status_code=404, detail="找不到指定部門")
-        targets = db.query(Device).filter(
-            Device.is_active == True,
-            Device.department_code == dept_code
-        ).all()
         target_value = dept_code
         target_label = f"部門：{dept.dept_name_zh} ({dept.dept_code})"
+        if send_to_app:
+            targets = db.query(Device).filter(
+                Device.is_active == True,
+                Device.department_code == dept_code
+            ).all()
     elif target_type == "user":
         if not req.user_id:
             raise HTTPException(status_code=422, detail="請選擇目標用戶")
         target_user = db.query(AdminUser).filter(AdminUser.id == req.user_id).first()
         if not target_user:
             raise HTTPException(status_code=404, detail="找不到指定用戶")
-        targets = db.query(Device).filter(
-            Device.is_active == True,
-            Device.assigned_user_id == target_user.id
-        ).all()
         target_value = str(target_user.id)
         target_label = f"用戶：{target_user.username}"
+        if send_to_app:
+            targets = db.query(Device).filter(
+                Device.is_active == True,
+                Device.assigned_user_id == target_user.id
+            ).all()
 
-    if not targets:
+    if send_to_app and not targets:
         raise HTTPException(status_code=400, detail="此目標範圍內目前沒有可推送的啟用裝置")
 
     notification = MdmNotification(
         title=title,
         body=body,
         priority=priority,
+        channels=channels,
         target_type=target_type,
         target_value=target_value,
         target_label=target_label,
         sender_username=sender_username,
         expires_in_hours=expires_in_hours,
+        effective_start_at=eff_start,
+        effective_end_at=eff_end,
+        is_revoked=False,
         total_targets=len(targets),
         sent_online=0,
         queued_offline=0,
-        created_at=hkt_naive_now(),
+        created_at=now_naive,
     )
     db.add(notification)
     db.flush()
 
     now_hkt = get_hkt_now()
-    now_naive = hkt_naive_now()
     sent_ts_ms = int(now_hkt.timestamp() * 1000)
+    eff_start_ms = hkt_naive_to_epoch_ms(eff_start) or sent_ts_ms
+    eff_end_ms = hkt_naive_to_epoch_ms(eff_end)
 
     sent_online = 0
     queued_offline = 0
@@ -2283,6 +2330,8 @@ async def send_mdm_notification(
             "priority": priority,
             "sender": sender_username,
             "sent_at_ms": sent_ts_ms,
+            "effective_start_at_ms": eff_start_ms,
+            "effective_end_at_ms": eff_end_ms,
         }
 
         pushed = await queue_or_send_command(
@@ -2333,11 +2382,72 @@ async def send_mdm_notification(
     return {
         "status": "success",
         "id": notification.id,
+        "channels": channels,
         "target_type": target_type,
         "target_label": target_label,
+        "effective_start_at": hkt_naive_to_iso(eff_start),
+        "effective_end_at": hkt_naive_to_iso(eff_end),
         "total_targets": len(targets),
         "sent_online": sent_online,
         "queued_offline": queued_offline,
+    }
+
+
+@router.post("/admin/notifications/{notification_id}/revoke")
+async def revoke_mdm_notification(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(verify_token)
+):
+    """手動撤回／提早下架通知（同時停止 Web 端與平板端跑馬燈／緊急廣播及預約提醒）。"""
+    noti = db.query(MdmNotification).filter(MdmNotification.id == notification_id).first()
+    if not noti:
+        raise HTTPException(status_code=404, detail="找不到指定通知")
+
+    operator = str(token_payload.get("sub") or token_payload.get("username") or "admin")
+    now_naive = hkt_naive_now()
+
+    if not noti.is_revoked:
+        noti.is_revoked = True
+        noti.revoked_at = now_naive
+        noti.revoked_by = operator
+
+    # 作廢所有尚未送達的待派通知指令
+    db.execute(text("""
+        UPDATE device_pending_commands
+        SET delivered_at = NOW()
+        WHERE action = 'DC_notification'
+          AND task_id LIKE :prefix
+          AND delivered_at IS NULL
+    """), {"prefix": f"noti_{notification_id}_%"})
+
+    deliveries = db.query(MdmNotificationDelivery).filter(
+        MdmNotificationDelivery.notification_id == notification_id
+    ).all()
+    device_ids = list({d.device_id for d in deliveries})
+    devices = (
+        db.query(Device).filter(Device.id.in_(device_ids), Device.is_active == True).all()
+        if device_ids else []
+    )
+    ts_ms = int(get_hkt_now().timestamp() * 1000)
+    revoked_pushed = 0
+    for idx, dev in enumerate(devices):
+        payload = {
+            "task_id": f"noti_revoke_{notification_id}_{dev.id}_{ts_ms}_{idx}",
+            "action": "DC_notification_revoke",
+            "target_app": "com.kowloondairy.mdmapp",
+            "notification_id": notification_id,
+        }
+        if await queue_or_send_command(db, dev, payload, dedup=False, expires_in_seconds=7 * 24 * 3600):
+            revoked_pushed += 1
+
+    db.commit()
+    return {
+        "status": "success",
+        "notification_id": notification_id,
+        "revoked_by": operator,
+        "revoked_at": hkt_naive_to_iso(noti.revoked_at),
+        "device_push_sent": revoked_pushed,
     }
 
 
@@ -2371,11 +2481,34 @@ async def list_mdm_notifications(
         )
         .all()
     )
+    ack_rows = (
+        db.query(
+            MdmNotificationDelivery.notification_id,
+            func.count(MdmNotificationDelivery.id),
+        )
+        .filter(
+            MdmNotificationDelivery.notification_id.in_(noti_ids),
+            MdmNotificationDelivery.acknowledged_at.isnot(None),
+        )
+        .group_by(MdmNotificationDelivery.notification_id)
+        .all()
+    )
+    web_ack_rows = (
+        db.query(
+            MdmNotificationWebAck.notification_id,
+            func.count(MdmNotificationWebAck.id),
+        )
+        .filter(MdmNotificationWebAck.notification_id.in_(noti_ids))
+        .group_by(MdmNotificationWebAck.notification_id)
+        .all()
+    )
 
     stats_by_id: Dict[int, Dict[str, int]] = {}
     for nid, st, cnt in counts_rows:
         bucket = stats_by_id.setdefault(nid, {})
         bucket[st] = int(cnt)
+    ack_by_id = {nid: int(cnt) for nid, cnt in ack_rows}
+    web_ack_by_id = {nid: int(cnt) for nid, cnt in web_ack_rows}
 
     items = []
     for n in notifications:
@@ -2385,11 +2518,17 @@ async def list_mdm_notifications(
             "title": n.title,
             "body": n.body,
             "priority": n.priority,
+            "channels": n.channels or "both",
             "target_type": n.target_type,
             "target_value": n.target_value,
             "target_label": n.target_label,
             "sender_username": n.sender_username,
             "expires_in_hours": n.expires_in_hours,
+            "effective_start_at": hkt_naive_to_iso(n.effective_start_at),
+            "effective_end_at": hkt_naive_to_iso(n.effective_end_at),
+            "is_revoked": bool(n.is_revoked),
+            "revoked_at": hkt_naive_to_iso(n.revoked_at),
+            "revoked_by": n.revoked_by,
             "total_targets": n.total_targets,
             "sent_online": n.sent_online,
             "queued_offline": n.queued_offline,
@@ -2397,6 +2536,8 @@ async def list_mdm_notifications(
             "sent_count": counts.get("sent", 0),
             "queued_count": counts.get("queued", 0),
             "failed_count": counts.get("failed", 0),
+            "acknowledged_count": ack_by_id.get(n.id, 0),
+            "web_ack_count": web_ack_by_id.get(n.id, 0),
             "created_at": hkt_naive_to_iso(n.created_at),
         })
 
@@ -2446,6 +2587,7 @@ async def get_notification_deliveries(
             "error_message": deliv.error_message,
             "sent_at": hkt_naive_to_iso(deliv.sent_at),
             "delivered_at": hkt_naive_to_iso(deliv.delivered_at),
+            "acknowledged_at": hkt_naive_to_iso(deliv.acknowledged_at),
             "created_at": hkt_naive_to_iso(deliv.created_at),
         })
 
@@ -2456,12 +2598,117 @@ async def get_notification_deliveries(
             "title": noti.title,
             "body": noti.body,
             "priority": noti.priority,
+            "channels": noti.channels or "both",
             "target_type": noti.target_type,
             "target_label": noti.target_label,
             "sender_username": noti.sender_username,
             "expires_in_hours": noti.expires_in_hours,
+            "effective_start_at": hkt_naive_to_iso(noti.effective_start_at),
+            "effective_end_at": hkt_naive_to_iso(noti.effective_end_at),
+            "is_revoked": bool(noti.is_revoked),
             "total_targets": noti.total_targets,
             "created_at": hkt_naive_to_iso(noti.created_at),
         },
         "deliveries": items,
+    }
+
+
+@router.get("/notifications/active")
+async def get_active_web_notifications(
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(verify_token)
+):
+    """取得目前登入帳號在 Web 端生效中的通知（包含一般通知、重要跑馬燈、緊急廣播）。"""
+    username = str(token_payload.get("sub") or token_payload.get("username") or "").strip()
+    user = db.query(AdminUser).filter(AdminUser.username == username).first() if username else None
+
+    now_naive = hkt_naive_now()
+    candidates = (
+        db.query(MdmNotification)
+        .filter(
+            MdmNotification.is_revoked == False,
+            MdmNotification.channels.in_(["both", "web"]),
+            or_(MdmNotification.effective_start_at.is_(None), MdmNotification.effective_start_at <= now_naive),
+            or_(MdmNotification.effective_end_at.is_(None), MdmNotification.effective_end_at > now_naive),
+        )
+        .order_by(MdmNotification.created_at.desc(), MdmNotification.id.desc())
+        .limit(100)
+        .all()
+    )
+
+    matched = []
+    for n in candidates:
+        if n.target_type == "all":
+            matched.append(n)
+        elif n.target_type == "department" and user and user.department_code and n.target_value == user.department_code:
+            matched.append(n)
+        elif n.target_type == "user" and user and n.target_value == str(user.id):
+            matched.append(n)
+
+    ack_map: Dict[int, Any] = {}
+    if user and matched:
+        matched_ids = [n.id for n in matched]
+        acks = db.query(MdmNotificationWebAck).filter(
+            MdmNotificationWebAck.user_id == user.id,
+            MdmNotificationWebAck.notification_id.in_(matched_ids),
+        ).all()
+        ack_map = {a.notification_id: a.acknowledged_at for a in acks}
+
+    return {
+        "status": "success",
+        "items": [
+            {
+                "id": n.id,
+                "title": n.title,
+                "body": n.body,
+                "priority": n.priority,
+                "channels": n.channels or "both",
+                "target_type": n.target_type,
+                "target_label": n.target_label,
+                "sender_username": n.sender_username,
+                "effective_start_at": hkt_naive_to_iso(n.effective_start_at),
+                "effective_end_at": hkt_naive_to_iso(n.effective_end_at),
+                "created_at": hkt_naive_to_iso(n.created_at),
+                "acknowledged": n.id in ack_map,
+                "acknowledged_at": hkt_naive_to_iso(ack_map.get(n.id)),
+            }
+            for n in matched
+        ],
+    }
+
+
+@router.post("/notifications/{notification_id}/ack")
+async def ack_web_notification(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(verify_token)
+):
+    """Web 端用戶確認已閱緊急廣播或通知。"""
+    noti = db.query(MdmNotification).filter(MdmNotification.id == notification_id).first()
+    if not noti:
+        raise HTTPException(status_code=404, detail="找不到指定通知")
+
+    username = str(token_payload.get("sub") or token_payload.get("username") or "").strip()
+    user = db.query(AdminUser).filter(AdminUser.username == username).first() if username else None
+    if not user:
+        raise HTTPException(status_code=401, detail="找不到對應帳號")
+
+    existing = db.query(MdmNotificationWebAck).filter(
+        MdmNotificationWebAck.notification_id == notification_id,
+        MdmNotificationWebAck.user_id == user.id,
+    ).first()
+    if not existing:
+        existing = MdmNotificationWebAck(
+            notification_id=notification_id,
+            user_id=user.id,
+            username=user.username,
+            acknowledged_at=hkt_naive_now(),
+        )
+        db.add(existing)
+        db.commit()
+
+    return {
+        "status": "success",
+        "notification_id": notification_id,
+        "acknowledged_at": hkt_naive_to_iso(existing.acknowledged_at),
     }

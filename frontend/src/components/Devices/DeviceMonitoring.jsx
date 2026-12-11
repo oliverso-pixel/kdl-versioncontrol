@@ -98,7 +98,9 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
   // 重設鎖定畫面密碼 (Reset Lock Screen Password)：只有 superuser 可用，後端也會再檢查一次
   const isSuperuser = localStorage.getItem('isSuperuser') === 'true';
   const [showResetPassword, setShowResetPassword] = useState(false);
+  const [lockPasswordMode, setLockPasswordMode] = useState('set'); // 'set' | 'clear'
   const [newLockPassword, setNewLockPassword] = useState('');
+  const [confirmLockPassword, setConfirmLockPassword] = useState('');
   const [showSwitchWifi, setShowSwitchWifi] = useState(false);
   const [wifiName, setWifiName] = useState('');
   const [wifiPassword, setWifiPassword] = useState('')
@@ -473,16 +475,39 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
 
   const closeResetPassword = () => {
     setShowResetPassword(false);
+    setLockPasswordMode('set');
     setNewLockPassword('');   // 密碼不留在畫面狀態裡
+    setConfirmLockPassword('');
   };
 
   const handleResetLockScreenPassword = async () => {
+    const label = selectedDevice.notes || selectedDevice.device_model || selectedDevice.android_id;
+    if (lockPasswordMode === 'clear') {
+      if (!window.confirm(`確定要取消設備「${label}」(${selectedDevice.android_id}) 的鎖定畫面密碼嗎？\n取消後平板無需密碼即可滑動解鎖。`)) return;
+      try {
+        await api.sendDeviceCommandV2(selectedDevice.android_id, {
+          action: 'DC_clear_password',
+          task_id: `task_${Date.now()}`,
+          target_app: 'com.kowloondairy.mdmapp',
+        });
+        closeResetPassword();
+        alert('✅ 已送出取消鎖屏密碼指令。');
+      } catch (err) {
+        const data = err.response?.data || {};
+        alert(`❌ 取消失敗：${data.detail || data.message || '設備可能處於離線狀態'}`);
+      }
+      return;
+    }
+
     if (!/^[0-9]{4,8}$/.test(newLockPassword)) {
       alert('密碼必須是 4 到 8 位數字');
       return;
     }
-    const label = selectedDevice.notes || selectedDevice.device_model || selectedDevice.android_id;
-    if (!window.confirm(`確定要把設備「${label}」(${selectedDevice.android_id}) 的鎖定畫面密碼改為 ${newLockPassword} 嗎？\n設備會立即鎖定，之後必須用新密碼解鎖。`)) return;
+    if (newLockPassword !== confirmLockPassword) {
+      alert('兩次輸入的密碼不一致');
+      return;
+    }
+    if (!window.confirm(`確定要把設備「${label}」(${selectedDevice.android_id}) 的鎖定畫面密碼設為 ${newLockPassword} 嗎？\n設備會立即鎖定，之後必須用新密碼解鎖。`)) return;
     try {
       await api.sendDeviceCommandV2(selectedDevice.android_id, {
         action: 'DC_reset_password',
@@ -1247,11 +1272,16 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                           <button
                             disabled={!canResetPassword}
                             title={resetPasswordBlockedReason}
-                            onClick={() => setShowResetPassword(true)}
+                            onClick={() => {
+                              setLockPasswordMode('set');
+                              setNewLockPassword('');
+                              setConfirmLockPassword('');
+                              setShowResetPassword(true);
+                            }}
                             className={`bg-purple-50 text-purple-700 hover:bg-purple-100 p-3.5 rounded-2xl flex flex-col items-center justify-center border border-purple-200 transition ${!canResetPassword ? 'opacity-50 cursor-not-allowed filter grayscale' : 'hover:-translate-y-0.5 shadow-sm'}`}
                           >
                             <Lock className="w-5 h-5 mb-1.5" />
-                            <span className="text-xs font-semibold">重設鎖屏密碼</span>
+                            <span className="text-xs font-semibold">鎖屏密碼管理</span>
                             {isOnline && resetPasswordBlockedReason && (
                               <span className="mt-1 text-[10px] leading-tight text-center text-gray-500">{resetPasswordBlockedReason}</span>
                             )}
@@ -1818,33 +1848,106 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
 
               {showResetPassword && (
                 <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 px-4">
-                  <div className="bg-white rounded-2xl shadow-xl w-full max-w-sm p-6">
-                    <h4 className="font-bold text-gray-800 mb-1">重設鎖定畫面密碼</h4>
+                  <div className="bg-white rounded-2xl shadow-xl w-full max-w-md p-6">
+                    <h4 className="font-bold text-gray-800 mb-1">鎖定畫面密碼管理</h4>
                     <p className="text-xs text-gray-500 mb-4 break-all">
                       設備：{selectedDevice.notes || selectedDevice.device_model} ({selectedDevice.android_id})
                     </p>
-                    <label className="block text-sm text-gray-700 mb-1" htmlFor="new-lock-password">新密碼（4 到 8 位數字）</label>
-                    <input
-                      id="new-lock-password"
-                      type="text"
-                      inputMode="numeric"
-                      autoComplete="off"
-                      autoFocus
-                      maxLength={8}
-                      value={newLockPassword}
-                      onChange={(e) => setNewLockPassword(e.target.value.replace(/[^0-9]/g, ''))}
-                      className="w-full border border-gray-300 rounded-lg p-2 text-lg tracking-widest font-mono focus:ring-purple-500"
-                    />
-                    <p className="text-xs text-gray-500 mt-2">送出後設備會立即鎖定。系統不會保存這組密碼，請自行告知現場人員。</p>
-                    <div className="mt-5 flex justify-end gap-2">
-                      <button onClick={closeResetPassword} className="px-4 py-2 rounded-lg text-sm border border-gray-300 text-gray-700 hover:bg-gray-50">取消</button>
+
+                    <div className="grid grid-cols-2 gap-2 mb-4">
                       <button
-                        disabled={!/^[0-9]{4,8}$/.test(newLockPassword)}
-                        onClick={handleResetLockScreenPassword}
-                        className="px-4 py-2 rounded-lg text-sm font-medium bg-purple-600 text-white hover:bg-purple-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                        type="button"
+                        onClick={() => setLockPasswordMode('set')}
+                        className={`py-2 px-3 rounded-xl text-xs font-semibold border transition ${
+                          lockPasswordMode === 'set'
+                            ? 'bg-purple-600 text-white border-purple-600'
+                            : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                        }`}
                       >
-                        重設密碼
+                        設定 / 重設密碼
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => setLockPasswordMode('clear')}
+                        className={`py-2 px-3 rounded-xl text-xs font-semibold border transition ${
+                          lockPasswordMode === 'clear'
+                            ? 'bg-rose-600 text-white border-rose-600'
+                            : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                        }`}
+                      >
+                        取消鎖屏密碼
+                      </button>
+                    </div>
+
+                    {lockPasswordMode === 'set' ? (
+                      <div className="space-y-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-gray-700 mb-1" htmlFor="new-lock-password">
+                            新密碼（4 到 8 位數字）
+                          </label>
+                          <input
+                            id="new-lock-password"
+                            type="password"
+                            inputMode="numeric"
+                            autoComplete="off"
+                            autoFocus
+                            maxLength={8}
+                            value={newLockPassword}
+                            onChange={(e) => setNewLockPassword(e.target.value.replace(/[^0-9]/g, ''))}
+                            className="w-full border border-gray-300 rounded-lg p-2.5 text-lg tracking-widest font-mono focus:ring-purple-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-gray-700 mb-1" htmlFor="confirm-lock-password">
+                            再次確認新密碼
+                          </label>
+                          <input
+                            id="confirm-lock-password"
+                            type="password"
+                            inputMode="numeric"
+                            autoComplete="off"
+                            maxLength={8}
+                            value={confirmLockPassword}
+                            onChange={(e) => setConfirmLockPassword(e.target.value.replace(/[^0-9]/g, ''))}
+                            className="w-full border border-gray-300 rounded-lg p-2.5 text-lg tracking-widest font-mono focus:ring-purple-500"
+                          />
+                          {confirmLockPassword && newLockPassword !== confirmLockPassword && (
+                            <p className="text-xs text-rose-600 mt-1">兩次輸入的密碼不一致</p>
+                          )}
+                        </div>
+                        <p className="text-xs text-gray-500 leading-relaxed">
+                          • 若裝置原本未設鎖屏，將直接設定並立即上鎖。<br />
+                          • 系統以裝置 RSA 公鑰加密送出且不留存明文，若遺失可再重設或取消鎖屏（支援 Direct Boot 開機狀態連線救援）。
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="rounded-xl bg-rose-50 border border-rose-200 p-3.5 text-xs text-rose-900 space-y-1.5 leading-relaxed">
+                        <p className="font-bold">將會清除平板目前的鎖屏 PIN 碼／密碼：</p>
+                        <p>• 執行後裝置將回復為「無密碼／滑動解鎖」狀態（需注意該裝置目前未套用強制密碼長度原則）。</p>
+                        <p>• 若忘記密碼或現場人員無法解鎖，只要平板仍在線或重開機連上已知 Wi-Fi，均可透過此操作遠端救援。</p>
+                      </div>
+                    )}
+
+                    <div className="mt-5 flex justify-end gap-2">
+                      <button onClick={closeResetPassword} className="px-4 py-2 rounded-lg text-sm border border-gray-300 text-gray-700 hover:bg-gray-50">
+                        取消
+                      </button>
+                      {lockPasswordMode === 'set' ? (
+                        <button
+                          disabled={!/^[0-9]{4,8}$/.test(newLockPassword) || newLockPassword !== confirmLockPassword}
+                          onClick={handleResetLockScreenPassword}
+                          className="px-4 py-2 rounded-lg text-sm font-medium bg-purple-600 text-white hover:bg-purple-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                          設定 / 重設密碼
+                        </button>
+                      ) : (
+                        <button
+                          onClick={handleResetLockScreenPassword}
+                          className="px-4 py-2 rounded-lg text-sm font-medium bg-rose-600 text-white hover:bg-rose-700"
+                        >
+                          確認取消鎖屏
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>

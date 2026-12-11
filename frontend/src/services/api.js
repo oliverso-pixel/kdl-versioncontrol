@@ -294,6 +294,19 @@ class ApiService {
   async getNotificationDeliveries(notificationId) {
     return this.request(`/api/v2/admin/notifications/${notificationId}/deliveries`);
   }
+  async revokeNotification(notificationId) {
+    return this.request(`/api/v2/admin/notifications/${notificationId}/revoke`, {
+      method: 'POST',
+    });
+  }
+  async getActiveWebNotifications() {
+    return this.request('/api/v2/notifications/active');
+  }
+  async ackWebNotification(notificationId) {
+    return this.request(`/api/v2/notifications/${notificationId}/ack`, {
+      method: 'POST',
+    });
+  }
   async getDepartments() { return this.request('/api/v2/departments'); }
   async getAdminDepartments() { return this.request('/api/v2/admin/departments'); }
   async createDepartment(data) { return this.request('/api/v2/admin/departments', { method: 'POST', body: JSON.stringify(data) }); }

@@ -7,6 +7,7 @@ from typing import Optional
 from .lock_password_crypto import TooLongToSeal, seal_for_tablet
 
 RESET_PASSWORD_ACTION = "DC_reset_password"
+CLEAR_PASSWORD_ACTION = "DC_clear_password"
 SWITCH_WIFI_ACTION = "DC_switch_wifi"
 GET_APP_DATA_ACTION = "get_app_data"
 SQL_QUERY_NAME = "sql_query"
@@ -14,11 +15,13 @@ _READONLY_SQL_START = ("SELECT", "WITH", "PRAGMA")
 
 # Only a superuser may send these, and only through the command endpoint
 # (the other paths to a tablet skip the checks and the masked history).
-SUPERUSER_ONLY_ACTIONS = frozenset({RESET_PASSWORD_ACTION, SWITCH_WIFI_ACTION})
+SUPERUSER_ONLY_ACTIONS = frozenset({
+    RESET_PASSWORD_ACTION, CLEAR_PASSWORD_ACTION, SWITCH_WIFI_ACTION,
+})
 
 # Values that must never be saved or logged: they are replaced in the history copy.
 SENSITIVE_KEYS = frozenset({
-    "new_password", "new_password_enc", "wifi_password", "wifi_password_enc", "secret",
+    "new_password", "new_password_enc", "clear_lock_enc", "wifi_password", "wifi_password_enc", "secret",
 })
 HIDDEN = "***"
 
@@ -65,6 +68,9 @@ def prepare_admin_command(command: dict, operator: dict, tablet: Optional[dict] 
             raise CommandRejected(422, "The lock screen password must be 4 to 8 digits")
         del to_device["new_password"]
         to_device["new_password_enc"] = _seal("lock", {"p": command["new_password"]}, tablet)
+
+    elif action == CLEAR_PASSWORD_ACTION:
+        to_device["clear_lock_enc"] = _seal("clear_lock", {"c": True}, tablet)
 
     elif action == SWITCH_WIFI_ACTION:
         ssid = command.get("ssid")
