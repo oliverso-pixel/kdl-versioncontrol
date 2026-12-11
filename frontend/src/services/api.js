@@ -278,6 +278,22 @@ class ApiService {
 
   // Users Management V2
   async getUsers() { return this.request('/api/v2/admin/users'); }
+  async getAssignableUsers() { return this.request('/api/v2/admin/assignable-users'); }
+  async sendNotification(payload) {
+    return this.request('/api/v2/admin/notifications/send', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+  async getNotifications({ limit = 50, targetType = '' } = {}) {
+    const params = new URLSearchParams();
+    params.append('limit', String(limit));
+    if (targetType) params.append('target_type', targetType);
+    return this.request(`/api/v2/admin/notifications?${params.toString()}`);
+  }
+  async getNotificationDeliveries(notificationId) {
+    return this.request(`/api/v2/admin/notifications/${notificationId}/deliveries`);
+  }
   async getDepartments() { return this.request('/api/v2/departments'); }
   async getAdminDepartments() { return this.request('/api/v2/admin/departments'); }
   async createDepartment(data) { return this.request('/api/v2/admin/departments', { method: 'POST', body: JSON.stringify(data) }); }

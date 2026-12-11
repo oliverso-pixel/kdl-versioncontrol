@@ -15,6 +15,7 @@ class DeviceCreate(DeviceBase):
     additional_info: Optional[Dict] = None
     notes: Optional[str] = None
     department_code: Optional[str] = None
+    assigned_user_id: Optional[int] = None
     imei: Optional[str] = None
     serial_number: Optional[str] = None
 
@@ -25,6 +26,7 @@ class DeviceUpdate(BaseModel):
     additional_info: Optional[Dict] = None
     notes: Optional[str] = None
     department_code: Optional[str] = None
+    assigned_user_id: Optional[int] = None
     imei: Optional[str] = None
     serial_number: Optional[str] = None
     is_active: Optional[bool] = None
@@ -35,6 +37,7 @@ class Device(DeviceBase):
     additional_info: Optional[str] = None
     notes: Optional[str] = None
     department_code: Optional[str] = None
+    assigned_user_id: Optional[int] = None
     imei: Optional[str] = None
     serial_number: Optional[str] = None
     is_active: bool

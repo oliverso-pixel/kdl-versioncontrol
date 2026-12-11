@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisco
 from fastapi.responses import JSONResponse
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
-from sqlalchemy import and_, or_, text
+from sqlalchemy import and_, or_, text, func
 from pydantic import BaseModel
 from typing import Dict, Any, List, Optional
 from datetime import datetime, time, date, timedelta
@@ -13,7 +13,10 @@ from ...core.utils import get_hkt_now, hkt_naive_now, hkt_naive_to_epoch_ms, hkt
 from ...core.redis_manager import redis_manager
 from ...core.geocoder import reverse_geocode_zh
 from ...core.device_commands import CommandRejected, SUPERUSER_ONLY_ACTIONS, prepare_admin_command
-from ...models import Device, Application, Branch, Version, SystemSetting, UpdateLog
+from ...models import (
+    Device, Application, Branch, Version, SystemSetting,
+    UpdateLog, AdminUser, MdmNotification, MdmNotificationDelivery,
+)
 from ...models.department import Department
 import json
 import secrets
@@ -311,12 +314,19 @@ async def flush_pending_commands(db: Session, device: Device) -> int:
             # 當下又斷了，停止繼續 flush
             break
         sent += 1
-        if row.action != "update_config":
+        if row.action not in ("update_config", "DC_notification"):
             db.execute(text("""
                 UPDATE device_pending_commands
                 SET delivered_at = NOW()
                 WHERE id = :id
             """), {"id": row.id})
+            dirty = True
+        elif row.action == "DC_notification":
+            db.execute(text("""
+                UPDATE mdm_notification_deliveries
+                SET status = 'sent', sent_at = COALESCE(sent_at, NOW())
+                WHERE task_id = :t_id AND status = 'queued'
+            """), {"t_id": row.task_id})
             dirty = True
 
     if dirty:
@@ -1040,6 +1050,25 @@ async def device_websocket(
                                   AND task_id = :t_id
                                   AND delivered_at IS NULL
                             """), {"d_id": device.id, "t_id": task_id})
+                            if action == "DC_notification":
+                                if status == "completed":
+                                    db.execute(text("""
+                                        UPDATE mdm_notification_deliveries
+                                        SET status = 'delivered',
+                                            delivered_at = NOW(),
+                                            sent_at = COALESCE(sent_at, NOW())
+                                        WHERE task_id = :t_id
+                                    """), {"t_id": task_id})
+                                else:
+                                    db.execute(text("""
+                                        UPDATE mdm_notification_deliveries
+                                        SET status = 'failed',
+                                            error_message = :err
+                                        WHERE task_id = :t_id
+                                    """), {
+                                        "t_id": task_id,
+                                        "err": str(result_data.get("message") or "notification_failed"),
+                                    })
                         db.commit()
                         logger.info(f"📝 [MDM WS 指令回報] 設備 {android_id} | 任務 {task_id} ({action}) | 狀態: {status}")
                         
@@ -1965,9 +1994,11 @@ async def get_all_devices_v2(db: Session = Depends(get_db), token: dict = Depend
     
     devices = db.query(Device).order_by(Device.last_check_time.desc()).all()
     dept_map = {dept.dept_code: dept for dept in db.query(Department).all()}
+    user_map = {u.id: u for u in db.query(AdminUser).all()}
     result = []
     for d in devices:
         dept = dept_map.get(d.department_code) if d.department_code else None
+        assigned_user = user_map.get(d.assigned_user_id) if d.assigned_user_id else None
         result.append({
             "id": d.id,
             "android_id": d.android_id,
@@ -1998,6 +2029,8 @@ async def get_all_devices_v2(db: Session = Depends(get_db), token: dict = Depend
             "department_code": d.department_code,
             "department_name_zh": dept.dept_name_zh if dept else None,
             "department_name_en": dept.dept_name_en if dept else None,
+            "assigned_user_id": d.assigned_user_id,
+            "assigned_username": assigned_user.username if assigned_user else None,
             "notes": d.notes
         })
     return result
@@ -2122,3 +2155,313 @@ async def device_get_specific_app_config(
         }
 
     return {"status": "success", "config": {}}
+
+
+# ----------------- MDM Notifications (Push & Delivery Tracking) ----------------- #
+
+class SendNotificationRequest(BaseModel):
+    title: str
+    body: str
+    priority: str = "normal"  # normal | high | urgent
+    target_type: str  # all | devices | department | user
+    device_ids: Optional[List[str]] = None
+    department_code: Optional[str] = None
+    user_id: Optional[int] = None
+    expires_in_hours: int = 24
+
+
+@router.post("/admin/notifications/send")
+async def send_mdm_notification(
+    req: SendNotificationRequest,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(verify_token)
+):
+    """推送訊息通知到全部裝置、指定裝置、某部門或某用戶名下裝置（支援離線佇列與送達回報）。"""
+    title = (req.title or "").strip()
+    body = (req.body or "").strip()
+    if not title or len(title) > 200:
+        raise HTTPException(status_code=422, detail="通知標題必須為 1 至 200 字元")
+    if not body or len(body) > 2000:
+        raise HTTPException(status_code=422, detail="通知內容必須為 1 至 2000 字元")
+
+    priority = (req.priority or "normal").strip().lower()
+    if priority not in ("normal", "high", "urgent"):
+        raise HTTPException(status_code=422, detail="無效的通知優先級")
+
+    target_type = (req.target_type or "").strip().lower()
+    if target_type not in ("all", "devices", "department", "user"):
+        raise HTTPException(status_code=422, detail="無效的推送目標類型")
+
+    expires_in_hours = max(1, min(int(req.expires_in_hours or 24), 168))
+    expires_in_seconds = expires_in_hours * 3600
+    sender_username = str(token_payload.get("sub") or token_payload.get("username") or "admin")
+
+    target_value = None
+    target_label = None
+    targets: List[Device] = []
+
+    if target_type == "all":
+        targets = db.query(Device).filter(Device.is_active == True).all()
+        target_label = "全部啟用裝置"
+    elif target_type == "devices":
+        raw_ids = [str(x).strip() for x in (req.device_ids or []) if str(x).strip()]
+        unique_ids = list(dict.fromkeys(raw_ids))
+        if not unique_ids:
+            raise HTTPException(status_code=422, detail="請至少選擇一台目標裝置")
+        targets = db.query(Device).filter(
+            Device.is_active == True,
+            Device.android_id.in_(unique_ids)
+        ).all()
+        target_value = json.dumps(unique_ids, ensure_ascii=False)
+        if len(targets) == 1:
+            d0 = targets[0]
+            target_label = f"指定裝置：{d0.notes or d0.device_model or d0.android_id}"
+        else:
+            target_label = f"指定裝置 ({len(targets)} 台)"
+    elif target_type == "department":
+        dept_code = (req.department_code or "").strip()
+        if not dept_code:
+            raise HTTPException(status_code=422, detail="請選擇目標部門")
+        dept = db.query(Department).filter(Department.dept_code == dept_code).first()
+        if not dept:
+            raise HTTPException(status_code=404, detail="找不到指定部門")
+        targets = db.query(Device).filter(
+            Device.is_active == True,
+            Device.department_code == dept_code
+        ).all()
+        target_value = dept_code
+        target_label = f"部門：{dept.dept_name_zh} ({dept.dept_code})"
+    elif target_type == "user":
+        if not req.user_id:
+            raise HTTPException(status_code=422, detail="請選擇目標用戶")
+        target_user = db.query(AdminUser).filter(AdminUser.id == req.user_id).first()
+        if not target_user:
+            raise HTTPException(status_code=404, detail="找不到指定用戶")
+        targets = db.query(Device).filter(
+            Device.is_active == True,
+            Device.assigned_user_id == target_user.id
+        ).all()
+        target_value = str(target_user.id)
+        target_label = f"用戶：{target_user.username}"
+
+    if not targets:
+        raise HTTPException(status_code=400, detail="此目標範圍內目前沒有可推送的啟用裝置")
+
+    notification = MdmNotification(
+        title=title,
+        body=body,
+        priority=priority,
+        target_type=target_type,
+        target_value=target_value,
+        target_label=target_label,
+        sender_username=sender_username,
+        expires_in_hours=expires_in_hours,
+        total_targets=len(targets),
+        sent_online=0,
+        queued_offline=0,
+        created_at=hkt_naive_now(),
+    )
+    db.add(notification)
+    db.flush()
+
+    now_hkt = get_hkt_now()
+    now_naive = hkt_naive_now()
+    sent_ts_ms = int(now_hkt.timestamp() * 1000)
+
+    sent_online = 0
+    queued_offline = 0
+
+    for idx, device in enumerate(targets):
+        task_id = f"noti_{notification.id}_{device.id}_{sent_ts_ms}_{idx}"
+        payload = {
+            "task_id": task_id,
+            "action": "DC_notification",
+            "target_app": "com.kowloondairy.mdmapp",
+            "notification_id": notification.id,
+            "title": title,
+            "body": body,
+            "priority": priority,
+            "sender": sender_username,
+            "sent_at_ms": sent_ts_ms,
+        }
+
+        pushed = await queue_or_send_command(
+            db,
+            device,
+            payload,
+            dedup=False,
+            expires_in_seconds=expires_in_seconds,
+            wait_for_ack=True,
+        )
+        if pushed:
+            sent_online += 1
+        else:
+            queued_offline += 1
+
+        delivery = MdmNotificationDelivery(
+            notification_id=notification.id,
+            device_id=device.id,
+            android_id=device.android_id,
+            task_id=task_id,
+            status="sent" if pushed else "queued",
+            sent_at=now_naive if pushed else None,
+            created_at=now_naive,
+        )
+        db.add(delivery)
+
+        try:
+            db.execute(text("""
+                INSERT INTO device_command_results (device_id, task_id, action, result_data, created_at)
+                VALUES (:d_id, :t_id, :act, :res, NOW())
+            """), {
+                "d_id": device.id,
+                "t_id": task_id,
+                "act": "DC_notification",
+                "res": json.dumps({
+                    "status": "sent" if pushed else "queued",
+                    "command_payload": payload,
+                    "message": "通知已發送至設備" if pushed else "設備離線，通知已加入待送佇列",
+                }, ensure_ascii=False),
+            })
+        except Exception as e:
+            logger.warning(f"寫入 Notification Command History 失敗 ({device.android_id}): {e}")
+
+    notification.sent_online = sent_online
+    notification.queued_offline = queued_offline
+    db.commit()
+
+    return {
+        "status": "success",
+        "id": notification.id,
+        "target_type": target_type,
+        "target_label": target_label,
+        "total_targets": len(targets),
+        "sent_online": sent_online,
+        "queued_offline": queued_offline,
+    }
+
+
+@router.get("/admin/notifications")
+async def list_mdm_notifications(
+    limit: int = Query(50, ge=1, le=200),
+    target_type: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(verify_token)
+):
+    """查詢 MDM 推送通知歷史及各狀態統計。"""
+    query = db.query(MdmNotification)
+    if target_type and target_type in ("all", "devices", "department", "user"):
+        query = query.filter(MdmNotification.target_type == target_type)
+
+    notifications = query.order_by(MdmNotification.created_at.desc(), MdmNotification.id.desc()).limit(limit).all()
+    if not notifications:
+        return {"status": "success", "items": []}
+
+    noti_ids = [n.id for n in notifications]
+    counts_rows = (
+        db.query(
+            MdmNotificationDelivery.notification_id,
+            MdmNotificationDelivery.status,
+            func.count(MdmNotificationDelivery.id),
+        )
+        .filter(MdmNotificationDelivery.notification_id.in_(noti_ids))
+        .group_by(
+            MdmNotificationDelivery.notification_id,
+            MdmNotificationDelivery.status,
+        )
+        .all()
+    )
+
+    stats_by_id: Dict[int, Dict[str, int]] = {}
+    for nid, st, cnt in counts_rows:
+        bucket = stats_by_id.setdefault(nid, {})
+        bucket[st] = int(cnt)
+
+    items = []
+    for n in notifications:
+        counts = stats_by_id.get(n.id, {})
+        items.append({
+            "id": n.id,
+            "title": n.title,
+            "body": n.body,
+            "priority": n.priority,
+            "target_type": n.target_type,
+            "target_value": n.target_value,
+            "target_label": n.target_label,
+            "sender_username": n.sender_username,
+            "expires_in_hours": n.expires_in_hours,
+            "total_targets": n.total_targets,
+            "sent_online": n.sent_online,
+            "queued_offline": n.queued_offline,
+            "delivered_count": counts.get("delivered", 0),
+            "sent_count": counts.get("sent", 0),
+            "queued_count": counts.get("queued", 0),
+            "failed_count": counts.get("failed", 0),
+            "created_at": hkt_naive_to_iso(n.created_at),
+        })
+
+    return {"status": "success", "items": items}
+
+
+@router.get("/admin/notifications/{notification_id}/deliveries")
+async def get_notification_deliveries(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(verify_token)
+):
+    """查詢單一通知在各目標裝置的送達狀態明細。"""
+    noti = db.query(MdmNotification).filter(MdmNotification.id == notification_id).first()
+    if not noti:
+        raise HTTPException(status_code=404, detail="找不到指定通知紀錄")
+
+    deliveries = db.query(MdmNotificationDelivery).filter(
+        MdmNotificationDelivery.notification_id == notification_id
+    ).order_by(MdmNotificationDelivery.id.asc()).all()
+
+    device_ids = list({d.device_id for d in deliveries})
+    devices_map = (
+        {dev.id: dev for dev in db.query(Device).filter(Device.id.in_(device_ids)).all()}
+        if device_ids else {}
+    )
+    dept_map = {dept.dept_code: dept for dept in db.query(Department).all()}
+    user_map = {u.id: u for u in db.query(AdminUser).all()}
+
+    items = []
+    for deliv in deliveries:
+        dev = devices_map.get(deliv.device_id)
+        dept = dept_map.get(dev.department_code) if dev and dev.department_code else None
+        assigned_user = user_map.get(dev.assigned_user_id) if dev and dev.assigned_user_id else None
+        items.append({
+            "id": deliv.id,
+            "device_id": deliv.device_id,
+            "android_id": deliv.android_id,
+            "task_id": deliv.task_id,
+            "device_model": dev.device_model if dev else None,
+            "notes": dev.notes if dev else None,
+            "department_code": dev.department_code if dev else None,
+            "department_name_zh": dept.dept_name_zh if dept else None,
+            "assigned_username": assigned_user.username if assigned_user else None,
+            "is_online": bool(dev.is_online) if dev else False,
+            "status": deliv.status,
+            "error_message": deliv.error_message,
+            "sent_at": hkt_naive_to_iso(deliv.sent_at),
+            "delivered_at": hkt_naive_to_iso(deliv.delivered_at),
+            "created_at": hkt_naive_to_iso(deliv.created_at),
+        })
+
+    return {
+        "status": "success",
+        "notification": {
+            "id": noti.id,
+            "title": noti.title,
+            "body": noti.body,
+            "priority": noti.priority,
+            "target_type": noti.target_type,
+            "target_label": noti.target_label,
+            "sender_username": noti.sender_username,
+            "expires_in_hours": noti.expires_in_hours,
+            "total_targets": noti.total_targets,
+            "created_at": hkt_naive_to_iso(noti.created_at),
+        },
+        "deliveries": items,
+    }

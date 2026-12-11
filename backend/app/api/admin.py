@@ -8,7 +8,7 @@ import json
 import shutil
 from datetime import datetime, timedelta
 from ..database import get_db
-from ..models import Application, Branch, Version, Device, UpdateLog
+from ..models import Application, Branch, Version, Device, UpdateLog, AdminUser
 from ..models.department import Department
 from ..schemas.application import Application as ApplicationSchema, ApplicationCreate, ApplicationUpdate
 from ..schemas.branch import Branch as BranchSchema, BranchCreate, BranchUpdate
@@ -1052,6 +1052,27 @@ async def update_device(
                     detail="Department not found"
                 )
         update_data['department_code'] = normalized_dept
+
+    # Handle assigned_user_id assignment / validation
+    if 'assigned_user_id' in update_data:
+        raw_uid = update_data['assigned_user_id']
+        if raw_uid in (None, "", 0, "0"):
+            update_data['assigned_user_id'] = None
+        else:
+            try:
+                uid_int = int(raw_uid)
+            except (TypeError, ValueError):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid assigned_user_id"
+                )
+            user_exists = db.query(AdminUser).filter(AdminUser.id == uid_int).first()
+            if not user_exists:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="User not found"
+                )
+            update_data['assigned_user_id'] = uid_int
 
     # Normalize manually entered imei / serial_number (empty string -> None)
     for opt_field in ('imei', 'serial_number'):

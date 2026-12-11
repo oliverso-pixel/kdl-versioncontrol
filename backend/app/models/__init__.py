@@ -6,6 +6,7 @@ from .update_log import UpdateLog
 from .api_key import ApiKey
 from .system_setting import SystemSetting
 from .admin_user import AdminUser
+from .notification import MdmNotification, MdmNotificationDelivery
 
 __all__ = [
     "Application", 
@@ -15,5 +16,7 @@ __all__ = [
     "UpdateLog",
     "ApiKey",
     "SystemSetting",
-    "AdminUser"
+    "AdminUser",
+    "MdmNotification",
+    "MdmNotificationDelivery",
 ]

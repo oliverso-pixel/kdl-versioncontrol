@@ -49,6 +49,16 @@ try:
             conn.commit()
             logger.info("✅ Added index devices.idx_devices_department_code")
 
+        if not conn.execute(text("SHOW COLUMNS FROM devices LIKE 'assigned_user_id'")).first():
+            conn.execute(text("ALTER TABLE devices ADD COLUMN assigned_user_id INT NULL"))
+            conn.commit()
+            logger.info("✅ Added column devices.assigned_user_id")
+
+        if not conn.execute(text("SHOW INDEX FROM devices WHERE Key_name = 'idx_devices_assigned_user_id'")).first():
+            conn.execute(text("ALTER TABLE devices ADD INDEX idx_devices_assigned_user_id (assigned_user_id)"))
+            conn.commit()
+            logger.info("✅ Added index devices.idx_devices_assigned_user_id")
+
         if not conn.execute(text("SHOW COLUMNS FROM device_location_history LIKE 'wifi_ssid'")).first():
             conn.execute(text("ALTER TABLE device_location_history ADD COLUMN wifi_ssid VARCHAR(100) NULL"))
             conn.commit()

@@ -23,6 +23,7 @@ class Device(Base):
     additional_info = Column(Text)  # JSON field for extra data
     notes = Column(Text)  # Admin notes
     department_code = Column(String(50), nullable=True, index=True)
+    assigned_user_id = Column(Integer, nullable=True, index=True)
     is_active = Column(Boolean, default=True)
 
     is_online = Column(Boolean, default=False)

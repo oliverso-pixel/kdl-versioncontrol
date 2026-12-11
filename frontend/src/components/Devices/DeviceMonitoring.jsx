@@ -1,6 +1,6 @@
 // frontend/src/components/Devices/DeviceMonitoring.jsx
 import React, { useState, useEffect, useRef } from 'react';
-import { Search, Smartphone, Battery, MapPin, Key, Cpu, RotateCcw, RefreshCw, DownloadCloud, Settings as SettingsIcon, History, Volume2, VolumeX, Edit, ShieldOff, Shield, Trash2, Power, Navigation, Clock, Lock, Wifi, Database, Building2, TrendingUp } from 'lucide-react';
+import { Search, Smartphone, Battery, MapPin, Key, Cpu, RotateCcw, RefreshCw, DownloadCloud, Settings as SettingsIcon, History, Volume2, VolumeX, Edit, ShieldOff, Shield, Trash2, Power, Navigation, Clock, Lock, Wifi, Database, Building2, TrendingUp, User } from 'lucide-react';
 import api from '../../services/api';
 import DatePicker from "react-datepicker";
 import "react-datepicker/dist/react-datepicker.css";
@@ -51,6 +51,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
   const [filterActive, setFilterActive] = useState(initialSearch ? 'all' : 'active'); // 'all', 'active', 'inactive'
   const [filterDepartment, setFilterDepartment] = useState('all'); // 'all', 'unassigned', or dept_code
   const [departments, setDepartments] = useState([]);
+  const [assignableUsers, setAssignableUsers] = useState([]);
   
   const [storeApps, setStoreApps] = useState([]);
   const [selectedInstallApp, setSelectedInstallApp] = useState("");
@@ -87,6 +88,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
     device_model: '',
     notes: '',
     department_code: '',
+    assigned_user_id: '',
     imei: '',
     serial_number: '',
   });
@@ -136,9 +138,19 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
     fetchDevices();
     fetchStoreApps();
     fetchDepartments();
+    fetchAssignableUsers();
     const interval = setInterval(fetchDevices, 10000);
     return () => clearInterval(interval);
   }, []);
+
+  const fetchAssignableUsers = async () => {
+    try {
+      const res = await api.getAssignableUsers();
+      setAssignableUsers(Array.isArray(res) ? res : []);
+    } catch (err) {
+      console.error('載入可指派用戶清單失敗:', err);
+    }
+  };
 
   const fetchDepartments = async () => {
     try {
@@ -649,6 +661,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
         device_model: editFormData.device_model,
         notes: editFormData.notes,
         department_code: editFormData.department_code || null,
+        assigned_user_id: editFormData.assigned_user_id ? Number(editFormData.assigned_user_id) : null,
         imei: (editFormData.imei || '').trim() || null,
         serial_number: (editFormData.serial_number || '').trim() || null,
       });
@@ -669,7 +682,8 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                       (device.serial_number && device.serial_number.toLowerCase().includes(q)) ||
                       (device.current_wifi && device.current_wifi.toLowerCase().includes(q)) ||
                       (device.department_code && device.department_code.toLowerCase().includes(q)) ||
-                      (device.department_name_zh && device.department_name_zh.toLowerCase().includes(q));
+                      (device.department_name_zh && device.department_name_zh.toLowerCase().includes(q)) ||
+                      (device.assigned_username && device.assigned_username.toLowerCase().includes(q));
 
     const matchOnline = filterOnline === 'all' ? true :
                         filterOnline === 'online' ? device.is_online : !device.is_online;
@@ -844,6 +858,12 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                     <Building2 className="w-3 h-3" />
                     {device.department_name_zh || device.department_code || '未分配部門'}
                   </span>
+                  {device.assigned_username && (
+                    <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold border bg-violet-50 text-violet-700 border-violet-200">
+                      <User className="w-3 h-3" />
+                      {device.assigned_username}
+                    </span>
+                  )}
                 </div>
                 <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-slate-500">
                   <span className="truncate">{device.device_model || '未知設備'}</span>
@@ -905,6 +925,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                     device_model: device.device_model || '',
                     notes: device.notes || '',
                     department_code: device.department_code || '',
+                    assigned_user_id: device.assigned_user_id ? String(device.assigned_user_id) : '',
                     imei: device.imei || '',
                     serial_number: device.serial_number || '',
                   });
@@ -970,6 +991,21 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                   {departments.map((dept) => (
                     <option key={dept.dept_code} value={dept.dept_code}>
                       {dept.dept_name_zh || dept.dept_code} ({dept.dept_code})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">指派用戶 (系統帳號)</label>
+                <select
+                  className="form-select mt-1"
+                  value={editFormData.assigned_user_id || ''}
+                  onChange={(e) => setEditFormData({ ...editFormData, assigned_user_id: e.target.value })}
+                >
+                  <option value="">未指派用戶</option>
+                  {assignableUsers.map((u) => (
+                    <option key={u.id} value={String(u.id)}>
+                      {u.username}{u.department_code ? ` (${u.department_code})` : ''}
                     </option>
                   ))}
                 </select>
@@ -1055,6 +1091,12 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                     <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-indigo-500/20 text-indigo-200 border border-indigo-400/30">
                       <Building2 className="w-3 h-3" />
                       {liveDevice?.department_name_zh || selectedDevice.department_name_zh || liveDevice?.department_code || selectedDevice.department_code}
+                    </span>
+                  )}
+                  {(liveDevice?.assigned_username || selectedDevice.assigned_username) && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-violet-500/20 text-violet-200 border border-violet-400/30">
+                      <User className="w-3 h-3" />
+                      {liveDevice?.assigned_username || selectedDevice.assigned_username}
                     </span>
                   )}
                 </div>

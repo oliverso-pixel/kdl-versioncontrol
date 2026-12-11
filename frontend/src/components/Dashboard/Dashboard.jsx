@@ -5,15 +5,137 @@ import {
 } from 'lucide-react';
 import api from '../../services/api';
 
-const VERSION_BAR_COLORS = [
-  'bg-indigo-600',
-  'bg-sky-500',
-  'bg-amber-500',
-  'bg-rose-500',
-  'bg-violet-500',
-  'bg-emerald-500',
-  'bg-slate-400',
+const VERSION_CHART_COLORS = [
+  '#4f46e5',
+  '#0ea5e9',
+  '#f59e0b',
+  '#f43f5e',
+  '#8b5cf6',
+  '#10b981',
+  '#64748b',
 ];
+
+const polarToCartesian = (cx, cy, r, angleDeg) => {
+  const rad = ((angleDeg - 90) * Math.PI) / 180.0;
+  return {
+    x: cx + r * Math.cos(rad),
+    y: cy + r * Math.sin(rad),
+  };
+};
+
+const describeDonutSlice = (cx, cy, rOuter, rInner, startAngle, endAngle) => {
+  const outerStart = polarToCartesian(cx, cy, rOuter, startAngle);
+  const outerEnd = polarToCartesian(cx, cy, rOuter, endAngle);
+  const innerEnd = polarToCartesian(cx, cy, rInner, endAngle);
+  const innerStart = polarToCartesian(cx, cy, rInner, startAngle);
+  const largeArc = endAngle - startAngle > 180 ? 1 : 0;
+  return [
+    `M ${outerStart.x.toFixed(2)} ${outerStart.y.toFixed(2)}`,
+    `A ${rOuter} ${rOuter} 0 ${largeArc} 1 ${outerEnd.x.toFixed(2)} ${outerEnd.y.toFixed(2)}`,
+    `L ${innerEnd.x.toFixed(2)} ${innerEnd.y.toFixed(2)}`,
+    `A ${rInner} ${rInner} 0 ${largeArc} 0 ${innerStart.x.toFixed(2)} ${innerStart.y.toFixed(2)}`,
+    'Z',
+  ].join(' ');
+};
+
+const VersionPieChart = ({ appItem, onSelectVersion }) => {
+  const [hoveredIdx, setHoveredIdx] = useState(null);
+  const versions = appItem.versions || [];
+  const total = appItem.total_installed || versions.reduce((s, v) => s + (v.count || 0), 0);
+
+  let angleCursor = 0;
+  const slices = versions.map((ver, idx) => {
+    const ratio = total > 0 ? (ver.count || 0) / total : 0;
+    const sweep = ratio * 360;
+    const startAngle = angleCursor;
+    const endAngle = angleCursor + sweep;
+    angleCursor = endAngle;
+    return {
+      ver,
+      idx,
+      color: VERSION_CHART_COLORS[idx % VERSION_CHART_COLORS.length],
+      startAngle,
+      endAngle,
+      sweep,
+    };
+  });
+
+  const activeSlice = hoveredIdx !== null ? slices[hoveredIdx] : null;
+
+  return (
+    <div className="relative w-44 h-44 shrink-0 flex items-center justify-center">
+      <svg viewBox="0 0 180 180" className="w-full h-full">
+        {slices.length === 1 || slices.some((s) => s.sweep >= 359.99) ? (
+          (() => {
+            const single = slices.find((s) => s.sweep >= 359.99) || slices[0];
+            if (!single) return null;
+            const isHovered = hoveredIdx === single.idx;
+            return (
+              <circle
+                cx="90"
+                cy="90"
+                r="60.5"
+                fill="none"
+                stroke={single.color}
+                strokeWidth={isHovered ? 35 : 31}
+                className="cursor-pointer transition-all"
+                onMouseEnter={() => setHoveredIdx(single.idx)}
+                onMouseLeave={() => setHoveredIdx(null)}
+                onClick={() => onSelectVersion(appItem, single.ver)}
+              >
+                <title>{`${single.ver.version_name} (code ${single.ver.version_code}): ${single.ver.count} 台 (${single.ver.percentage}%)`}</title>
+              </circle>
+            );
+          })()
+        ) : (
+          slices.map((s) => {
+            if (s.sweep <= 0) return null;
+            const isHovered = hoveredIdx === s.idx;
+            const d = describeDonutSlice(90, 90, isHovered ? 79 : 76, 45, s.startAngle, s.endAngle);
+            return (
+              <path
+                key={`${s.ver.version_code}-${s.ver.version_name}`}
+                d={d}
+                fill={s.color}
+                stroke="#ffffff"
+                strokeWidth="2"
+                className="cursor-pointer transition-all"
+                onMouseEnter={() => setHoveredIdx(s.idx)}
+                onMouseLeave={() => setHoveredIdx(null)}
+                onClick={() => onSelectVersion(appItem, s.ver)}
+              >
+                <title>{`${s.ver.version_name} (code ${s.ver.version_code}): ${s.ver.count} 台 (${s.ver.percentage}%)`}</title>
+              </path>
+            );
+          })
+        )}
+      </svg>
+
+      {/* Donut Center Label */}
+      <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center px-6">
+        {activeSlice ? (
+          <>
+            <span className="text-[11px] font-mono font-bold text-slate-800 truncate max-w-[78px]">
+              {activeSlice.ver.version_name}
+            </span>
+            <span className="text-sm font-extrabold text-indigo-600">
+              {activeSlice.ver.percentage}%
+            </span>
+            <span className="text-[10px] text-slate-500">
+              {activeSlice.ver.count} 台
+            </span>
+          </>
+        ) : (
+          <>
+            <span className="text-[10px] font-semibold text-slate-400">共安裝</span>
+            <span className="text-lg font-extrabold text-slate-900 leading-tight">{total}</span>
+            <span className="text-[10px] text-slate-500">台裝置</span>
+          </>
+        )}
+      </div>
+    </div>
+  );
+};
 
 const Dashboard = ({ onNavigate }) => {
   const [devices, setDevices] = useState([]);
@@ -314,57 +436,52 @@ const Dashboard = ({ onNavigate }) => {
                   </div>
                 </div>
 
-                {/* Stacked Bar */}
-                <div className="h-2.5 w-full rounded-full bg-slate-200 overflow-hidden flex">
-                  {appItem.versions.map((ver, idx) => (
-                    <div
-                      key={`${ver.version_code}-${ver.version_name}`}
-                      className={`${VERSION_BAR_COLORS[idx % VERSION_BAR_COLORS.length]} h-full transition-all`}
-                      style={{ width: `${ver.percentage}%` }}
-                      title={`${ver.version_name} (code ${ver.version_code}): ${ver.count} 台 (${ver.percentage}%)`}
-                    />
-                  ))}
-                </div>
+                {/* Pie Chart + Version Breakdown List */}
+                <div className="flex flex-col sm:flex-row items-center gap-4 pt-1">
+                  <VersionPieChart appItem={appItem} onSelectVersion={openVersionDrillDown} />
 
-                {/* Version Breakdown List */}
-                <div className="space-y-1.5">
-                  {appItem.versions.map((ver, idx) => {
-                    const colorDot = VERSION_BAR_COLORS[idx % VERSION_BAR_COLORS.length];
-                    return (
-                      <button
-                        key={`${ver.version_code}-${ver.version_name}`}
-                        type="button"
-                        onClick={() => openVersionDrillDown(appItem, ver)}
-                        className="w-full text-left flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white border border-slate-200/90 hover:border-indigo-300 hover:bg-indigo-50/40 transition group"
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${colorDot}`} />
-                          <span className="font-mono text-xs font-bold text-slate-900 truncate">
-                            {ver.version_name}
-                          </span>
-                          <span className="text-[11px] text-slate-400 font-mono">
-                            (code {ver.version_code})
-                          </span>
-                          {ver.is_latest ? (
-                            <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-100 text-emerald-700">
-                              最新
+                  <div className="flex-1 w-full space-y-1.5">
+                    {appItem.versions.map((ver, idx) => {
+                      const sliceColor = VERSION_CHART_COLORS[idx % VERSION_CHART_COLORS.length];
+                      return (
+                        <button
+                          key={`${ver.version_code}-${ver.version_name}`}
+                          type="button"
+                          onClick={() => openVersionDrillDown(appItem, ver)}
+                          className="w-full text-left flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white border border-slate-200/90 hover:border-indigo-300 hover:bg-indigo-50/40 transition group"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className="w-2.5 h-2.5 rounded-full shrink-0"
+                              style={{ backgroundColor: sliceColor }}
+                            />
+                            <span className="font-mono text-xs font-bold text-slate-900 truncate">
+                              {ver.version_name}
                             </span>
-                          ) : (
-                            <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800">
-                              舊版
+                            <span className="text-[11px] text-slate-400 font-mono">
+                              (code {ver.version_code})
                             </span>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0 text-xs">
-                          <span className="font-semibold text-slate-800">{ver.count} 台</span>
-                          <span className="font-mono text-slate-500 w-12 text-right">{ver.percentage}%</span>
-                          <span className="text-indigo-600 font-semibold text-[11px] opacity-80 group-hover:opacity-100">
-                            查看裝置 →
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })}
+                            {ver.is_latest ? (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-100 text-emerald-700">
+                                最新
+                              </span>
+                            ) : (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800">
+                                舊版
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0 text-xs">
+                            <span className="font-semibold text-slate-800">{ver.count} 台</span>
+                            <span className="font-mono text-slate-500 w-12 text-right">{ver.percentage}%</span>
+                            <span className="text-indigo-600 font-semibold text-[11px] opacity-80 group-hover:opacity-100">
+                              查看裝置 →
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
             ))}

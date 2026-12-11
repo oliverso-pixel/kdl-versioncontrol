@@ -103,6 +103,34 @@ async def get_users(db: Session = Depends(get_db), token: dict = Depends(verify_
         
     return result
 
+@router.get("/admin/assignable-users")
+async def get_assignable_users(
+    db: Session = Depends(get_db),
+    token: dict = Depends(verify_token)
+):
+    """取得可綁定至裝置的系統帳號清單及名下啟用裝置數（供設備指派與通知推送使用）。"""
+    users = db.query(AdminUser).filter(AdminUser.is_active == True).order_by(AdminUser.username.asc()).all()
+    dept_map = {dept.dept_code: dept for dept in db.query(Department).all()}
+    device_counts = Counter(
+        uid for (uid,) in db.query(Device.assigned_user_id).filter(
+            Device.is_active == True,
+            Device.assigned_user_id.isnot(None)
+        ).all() if uid is not None
+    )
+    return [
+        {
+            "id": u.id,
+            "username": u.username,
+            "email": u.email,
+            "department_code": u.department_code,
+            "department_name_zh": dept_map[u.department_code].dept_name_zh if u.department_code in dept_map else None,
+            "is_active": bool(u.is_active),
+            "device_count": device_counts.get(u.id, 0),
+        }
+        for u in users
+    ]
+
+
 @router.get("/departments", response_model=List[DepartmentResponse])
 async def get_departments(
     db: Session = Depends(get_db),
@@ -356,6 +384,9 @@ async def delete_user(user_id: int, db: Session = Depends(get_db), token: dict =
 
     user = db.query(AdminUser).filter(AdminUser.id == user_id).first()
     if user:
+        db.query(Device).filter(Device.assigned_user_id == user_id).update(
+            {Device.assigned_user_id: None}, synchronize_session=False
+        )
         db.delete(user)
         db.commit()
     return {"status": "success"}
