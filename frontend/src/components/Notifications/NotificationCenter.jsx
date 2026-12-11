@@ -85,17 +85,31 @@ export default function NotificationCenter() {
   );
 
   const loadReferenceData = async () => {
-    try {
-      const [devRes, deptRes, userRes] = await Promise.all([
-        api.getDevicesV2(),
-        api.getDepartments(),
-        api.getAssignableUsers(),
-      ]);
+    const [devResult, deptResult, userResult] = await Promise.allSettled([
+      api.getAllDevicesV2(),
+      api.getDepartments(),
+      api.getAssignableUsers(),
+    ]);
+
+    if (devResult.status === 'fulfilled') {
+      const devRes = devResult.value;
       setDevices(Array.isArray(devRes) ? devRes : []);
+    } else {
+      console.error('載入裝置清單失敗:', devResult.reason);
+    }
+
+    if (deptResult.status === 'fulfilled') {
+      const deptRes = deptResult.value;
       setDepartments(Array.isArray(deptRes) ? deptRes : (Array.isArray(deptRes?.data) ? deptRes.data : []));
+    } else {
+      console.error('載入部門清單失敗:', deptResult.reason);
+    }
+
+    if (userResult.status === 'fulfilled') {
+      const userRes = userResult.value;
       setUsers(Array.isArray(userRes) ? userRes : []);
-    } catch (err) {
-      console.error('載入通知中心基礎資料失敗:', err);
+    } else {
+      console.error('載入可指派用戶失敗:', userResult.reason);
     }
   };
 
