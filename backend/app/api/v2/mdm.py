@@ -1627,6 +1627,154 @@ async def get_admin_store_app_details(
         
     return {"status": "success", "data": app_data}
 
+
+@router.get("/admin/dashboard/app-version-distribution")
+async def get_dashboard_app_version_distribution(
+    include_inactive: bool = Query(False, description="是否包含已停用裝置"),
+    db: Session = Depends(get_db),
+    token: dict = Depends(verify_token),
+):
+    """
+    [Web Panel] 統計現有裝置上各企業 App 的已安裝版本比例與對應裝置清單。
+    預設僅統計啟用中裝置 (devices.is_active = 1)。
+    """
+    now_hkt = hkt_naive_now()
+
+    apps_list = db.query(Application).filter(Application.is_active == True).all()
+    app_by_pk = {a.id: a for a in apps_list}
+
+    branches_list = db.query(Branch).filter(Branch.is_active == True).all()
+    branch_name_by_id = {b.id: b.branch_name for b in branches_list}
+
+    versions_list = db.query(Version).filter(Version.is_active == True).all()
+    ver_by_app_branch_vc = {}
+    ver_by_app_vc = {}
+    latest_vc_by_app = {}
+    latest_name_by_app = {}
+
+    for v in versions_list:
+        ver_by_app_branch_vc[(v.application_id, v.branch_id, v.version_code)] = v
+        existing_v = ver_by_app_vc.get((v.application_id, v.version_code))
+        if existing_v is None or v.id > existing_v.id:
+            ver_by_app_vc[(v.application_id, v.version_code)] = v
+
+        # 排除尚未到達 scheduled_at 的預約發布版本
+        if v.scheduled_at is None or v.scheduled_at <= now_hkt:
+            prev_max = latest_vc_by_app.get(v.application_id)
+            if prev_max is None or v.version_code > prev_max:
+                latest_vc_by_app[v.application_id] = v.version_code
+                latest_name_by_app[v.application_id] = v.version_name
+
+    dept_map = {dept.dept_code: dept for dept in db.query(Department).all()}
+
+    active_filter = "" if include_inactive else "AND d.is_active = 1"
+    rows = db.execute(text(f"""
+        SELECT
+            dia.application_id AS app_pk,
+            dia.current_version_code AS version_code,
+            dia.branch_id AS branch_id,
+            dia.installed_at AS installed_at,
+            d.id AS device_id,
+            d.android_id AS android_id,
+            d.notes AS notes,
+            d.device_model AS device_model,
+            d.department_code AS department_code,
+            d.is_online AS is_online,
+            d.is_active AS is_active,
+            d.battery_level AS battery_level,
+            d.last_check_time AS last_check_time
+        FROM device_installed_apps dia
+        JOIN devices d ON d.id = dia.device_id
+        JOIN applications a ON a.id = dia.application_id
+        WHERE a.is_active = 1 {active_filter}
+        ORDER BY d.notes ASC, d.device_model ASC, d.android_id ASC
+    """)).fetchall()
+
+    grouped: Dict[int, Dict[str, Any]] = {}
+    for row in rows:
+        app_obj = app_by_pk.get(row.app_pk)
+        if not app_obj:
+            continue
+
+        if row.app_pk not in grouped:
+            grouped[row.app_pk] = {
+                "app_id": app_obj.app_id,
+                "name": app_obj.name,
+                "latest_version_code": latest_vc_by_app.get(row.app_pk),
+                "latest_version_name": latest_name_by_app.get(row.app_pk),
+                "total_installed": 0,
+                "versions_map": {},
+            }
+
+        vc = int(row.version_code) if row.version_code is not None else 0
+        matched_ver = (
+            ver_by_app_branch_vc.get((row.app_pk, row.branch_id, vc))
+            if row.branch_id is not None
+            else None
+        ) or ver_by_app_vc.get((row.app_pk, vc))
+
+        ver_name = matched_ver.version_name if matched_ver else f"v{vc}"
+        ver_key = (vc, ver_name)
+
+        app_bucket = grouped[row.app_pk]
+        app_bucket["total_installed"] += 1
+
+        if ver_key not in app_bucket["versions_map"]:
+            latest_vc = app_bucket["latest_version_code"]
+            app_bucket["versions_map"][ver_key] = {
+                "version_code": vc,
+                "version_name": ver_name,
+                "is_latest": bool(latest_vc is not None and vc >= latest_vc),
+                "devices": [],
+            }
+
+        dept = dept_map.get(row.department_code) if row.department_code else None
+        app_bucket["versions_map"][ver_key]["devices"].append({
+            "id": row.device_id,
+            "android_id": row.android_id,
+            "notes": row.notes,
+            "device_model": row.device_model,
+            "department_code": row.department_code,
+            "department_name_zh": dept.dept_name_zh if dept else None,
+            "branch_name": branch_name_by_id.get(row.branch_id) if row.branch_id else None,
+            "is_online": bool(row.is_online),
+            "is_active": bool(row.is_active),
+            "battery_level": row.battery_level,
+            "current_wifi": ws_manager.current_wifi.get(row.android_id),
+            "last_check_time": row.last_check_time.isoformat() if row.last_check_time else None,
+            "installed_at": row.installed_at.isoformat() if row.installed_at else None,
+        })
+
+    result = []
+    for app_pk, bucket in grouped.items():
+        total = bucket["total_installed"]
+        versions_out = []
+        for (_vc, _vname), v_data in sorted(
+            bucket["versions_map"].items(), key=lambda kv: kv[0][0], reverse=True
+        ):
+            cnt = len(v_data["devices"])
+            versions_out.append({
+                "version_code": v_data["version_code"],
+                "version_name": v_data["version_name"],
+                "is_latest": v_data["is_latest"],
+                "count": cnt,
+                "percentage": round((cnt * 100.0) / total, 1) if total > 0 else 0.0,
+                "devices": v_data["devices"],
+            })
+
+        result.append({
+            "app_id": bucket["app_id"],
+            "name": bucket["name"],
+            "latest_version_code": bucket["latest_version_code"],
+            "latest_version_name": bucket["latest_version_name"],
+            "total_installed": total,
+            "versions": versions_out,
+        })
+
+    result.sort(key=lambda item: (-item["total_installed"], item["name"] or item["app_id"]))
+    return {"status": "success", "data": result}
+
+
 # ----------------- installed-apps location-history ----------------- #
 
 @router.get("/admin/devices/{android_id}/installed-apps")

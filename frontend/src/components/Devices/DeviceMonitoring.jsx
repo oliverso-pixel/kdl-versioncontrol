@@ -42,13 +42,13 @@ const CLIENT_DEFAULT_QUERIES = [
 ];
 
 
-const DeviceMonitoringV2 = () => {
+const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
   const [allDevices, setAllDevices] = useState([]);
-  const [searchTerm, setSearchTerm] = useState('');
+  const [searchTerm, setSearchTerm] = useState(initialSearch || '');
   
   // 篩選條件狀態 (預設: 線上 / 啟用中)
-  const [filterOnline, setFilterOnline] = useState('online'); // 'all', 'online', 'offline'
-  const [filterActive, setFilterActive] = useState('active'); // 'all', 'active', 'inactive'
+  const [filterOnline, setFilterOnline] = useState(initialSearch ? 'all' : 'online'); // 'all', 'online', 'offline'
+  const [filterActive, setFilterActive] = useState(initialSearch ? 'all' : 'active'); // 'all', 'active', 'inactive'
   const [filterDepartment, setFilterDepartment] = useState('all'); // 'all', 'unassigned', or dept_code
   const [departments, setDepartments] = useState([]);
   
@@ -123,6 +123,15 @@ const DeviceMonitoringV2 = () => {
   const [loadingCommandHistory, setLoadingCommandHistory] = useState(false);
   const [expandedCommandId, setExpandedCommandId] = useState(null);
   
+  useEffect(() => {
+    if (initialSearch) {
+      setSearchTerm(initialSearch);
+      setFilterOnline('all');
+      setFilterActive('all');
+      setFilterDepartment('all');
+    }
+  }, [initialSearch]);
+
   useEffect(() => {
     fetchDevices();
     fetchStoreApps();
@@ -713,6 +722,12 @@ const DeviceMonitoringV2 = () => {
 
   const datePickerRef = useRef(null);
 
+  // 線上與離線統計僅計算啟用中裝置 (is_active)，避免已停用裝置混淆離線數
+  const activeDevicesList = allDevices.filter(d => d.is_active);
+  const onlineActiveCount = activeDevicesList.filter(d => d.is_online).length;
+  const offlineActiveCount = activeDevicesList.filter(d => !d.is_online).length;
+  const deactivatedCount = allDevices.length - activeDevicesList.length;
+
   return (
     <div className="space-y-6">
       <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5">
@@ -726,27 +741,27 @@ const DeviceMonitoringV2 = () => {
               篩選顯示：{filteredDevices.length} / {allDevices.length}
             </span>
             <span className="inline-flex items-center rounded-full bg-emerald-50 border border-emerald-200 px-3 py-1 text-xs font-semibold text-emerald-700">
-              線上：{allDevices.filter(d => d.is_online).length}
+              啟用中線上：{onlineActiveCount}
             </span>
           </div>
         </div>
 
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4 mt-4">
           <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">線上設備</p>
-            <p className="mt-1.5 text-2xl font-bold text-emerald-600">{allDevices.filter(d => d.is_online).length}</p>
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">線上設備（啟用中）</p>
+            <p className="mt-1.5 text-2xl font-bold text-emerald-600">{onlineActiveCount}</p>
           </div>
           <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">離線設備</p>
-            <p className="mt-1.5 text-2xl font-bold text-slate-700">{allDevices.filter(d => !d.is_online).length}</p>
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">離線設備（不含已停用）</p>
+            <p className="mt-1.5 text-2xl font-bold text-slate-700">{offlineActiveCount}</p>
           </div>
           <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5">
             <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">已啟用</p>
-            <p className="mt-1.5 text-2xl font-bold text-indigo-600">{allDevices.filter(d => d.is_active).length}</p>
+            <p className="mt-1.5 text-2xl font-bold text-indigo-600">{activeDevicesList.length}</p>
           </div>
           <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5">
             <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">已停用</p>
-            <p className="mt-1.5 text-2xl font-bold text-slate-500">{allDevices.filter(d => !d.is_active).length}</p>
+            <p className="mt-1.5 text-2xl font-bold text-slate-500">{deactivatedCount}</p>
           </div>
         </div>
       </div>

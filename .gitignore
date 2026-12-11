@@ -8,6 +8,7 @@ backend/app/static/apks/
 backend/backups/
 backend/logs/
 backend/tests/
+backend/migrations/
 
 frontend/README.md
 frontend/package.json

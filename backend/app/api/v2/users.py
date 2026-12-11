@@ -2,23 +2,52 @@ from fastapi import APIRouter, Depends, HTTPException, status, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy import collate
-from typing import List
+from typing import List, Optional
+from collections import Counter
 from ...database import get_db
 from ...core.security import verify_token, hash_password
 from ...models.admin_user import AdminUser
 from .auth import FAILED_LOGIN_CACHE
 from ...models.department import Department
+from ...models.device import Device
 import json 
 
 router = APIRouter(tags=["Users V2"])
 
 class DepartmentResponse(BaseModel):
+    dept_id: int
     dept_code: str
     dept_name_zh: str
     dept_name_en: str
 
     class Config:
         from_attributes = True
+
+
+class DepartmentCreate(BaseModel):
+    dept_code: str
+    dept_name_zh: str
+    dept_name_en: str
+
+
+class DepartmentUpdate(BaseModel):
+    dept_code: Optional[str] = None
+    dept_name_zh: Optional[str] = None
+    dept_name_en: Optional[str] = None
+
+
+def _require_department_admin(token: dict) -> None:
+    if bool(token.get("is_superuser", False)):
+        return
+    try:
+        perm_level = int(token.get("permission_level", 0))
+    except (TypeError, ValueError):
+        perm_level = 0
+    if perm_level < 3:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="權限不足，僅高級管理員或超級管理員可管理部門。"
+        )
 
 @router.get("/admin/users")
 async def get_users(db: Session = Depends(get_db), token: dict = Depends(verify_token)):
@@ -79,8 +108,190 @@ async def get_departments(
     db: Session = Depends(get_db),
     token: dict = Depends(verify_token)
 ):
-    departments = db.query(Department).all()
+    departments = db.query(Department).order_by(Department.dept_id.asc()).all()
     return departments
+
+
+@router.get("/admin/departments")
+async def get_admin_departments(
+    db: Session = Depends(get_db),
+    token: dict = Depends(verify_token)
+):
+    """取得所有部門及關聯設備數／帳號數統計。"""
+    departments = db.query(Department).order_by(Department.dept_id.asc()).all()
+    active_dev_counts = Counter(
+        code for (code,) in db.query(Device.department_code).filter(
+            Device.is_active == True,
+            Device.department_code.isnot(None)
+        ).all() if code
+    )
+    total_dev_counts = Counter(
+        code for (code,) in db.query(Device.department_code).filter(
+            Device.department_code.isnot(None)
+        ).all() if code
+    )
+    user_counts = Counter(
+        code for (code,) in db.query(AdminUser.department_code).filter(
+            AdminUser.department_code.isnot(None)
+        ).all() if code
+    )
+
+    return [
+        {
+            "dept_id": dept.dept_id,
+            "dept_code": dept.dept_code,
+            "dept_name_zh": dept.dept_name_zh,
+            "dept_name_en": dept.dept_name_en,
+            "device_count": active_dev_counts.get(dept.dept_code, 0),
+            "total_device_count": total_dev_counts.get(dept.dept_code, 0),
+            "user_count": user_counts.get(dept.dept_code, 0),
+            "created_at": dept.created_at.isoformat() if dept.created_at else None,
+            "updated_at": dept.updated_at.isoformat() if dept.updated_at else None,
+        }
+        for dept in departments
+    ]
+
+
+@router.post("/admin/departments", status_code=status.HTTP_201_CREATED)
+async def create_department(
+    payload: DepartmentCreate,
+    db: Session = Depends(get_db),
+    token: dict = Depends(verify_token)
+):
+    _require_department_admin(token)
+    dept_code = (payload.dept_code or "").strip()
+    dept_name_zh = (payload.dept_name_zh or "").strip()
+    dept_name_en = (payload.dept_name_en or "").strip()
+
+    if not dept_code or not dept_name_zh or not dept_name_en:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="部門代碼、中文名稱與英文名稱皆為必填。"
+        )
+
+    existing = db.query(Department).filter(
+        collate(Department.dept_code, "utf8mb4_unicode_ci") == dept_code
+    ).first()
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="部門代碼已存在"
+        )
+
+    dept = Department(
+        dept_code=dept_code,
+        dept_name_zh=dept_name_zh,
+        dept_name_en=dept_name_en,
+    )
+    db.add(dept)
+    db.commit()
+    db.refresh(dept)
+    return {
+        "dept_id": dept.dept_id,
+        "dept_code": dept.dept_code,
+        "dept_name_zh": dept.dept_name_zh,
+        "dept_name_en": dept.dept_name_en,
+        "created_at": dept.created_at.isoformat() if dept.created_at else None,
+        "updated_at": dept.updated_at.isoformat() if dept.updated_at else None,
+    }
+
+
+@router.put("/admin/departments/{dept_id}")
+async def update_department(
+    dept_id: int,
+    payload: DepartmentUpdate,
+    db: Session = Depends(get_db),
+    token: dict = Depends(verify_token)
+):
+    _require_department_admin(token)
+    dept = db.query(Department).filter(Department.dept_id == dept_id).first()
+    if not dept:
+        raise HTTPException(status_code=404, detail="找不到指定部門")
+
+    old_code = dept.dept_code
+    new_code = old_code
+    if payload.dept_code is not None:
+        new_code = payload.dept_code.strip()
+        if not new_code:
+            raise HTTPException(status_code=400, detail="部門代碼不可為空")
+        if new_code != old_code:
+            dup = db.query(Department).filter(
+                collate(Department.dept_code, "utf8mb4_unicode_ci") == new_code,
+                Department.dept_id != dept_id,
+            ).first()
+            if dup:
+                raise HTTPException(status_code=400, detail="新的部門代碼已被使用")
+
+    if payload.dept_name_zh is not None:
+        zh = payload.dept_name_zh.strip()
+        if not zh:
+            raise HTTPException(status_code=400, detail="中文名稱不可為空")
+        dept.dept_name_zh = zh
+
+    if payload.dept_name_en is not None:
+        en = payload.dept_name_en.strip()
+        if not en:
+            raise HTTPException(status_code=400, detail="英文名稱不可為空")
+        dept.dept_name_en = en
+
+    if new_code != old_code:
+        db.query(Device).filter(Device.department_code == old_code).update(
+            {Device.department_code: new_code}, synchronize_session=False
+        )
+        db.query(AdminUser).filter(AdminUser.department_code == old_code).update(
+            {AdminUser.department_code: new_code}, synchronize_session=False
+        )
+        dept.dept_code = new_code
+
+    db.commit()
+    db.refresh(dept)
+    return {
+        "dept_id": dept.dept_id,
+        "dept_code": dept.dept_code,
+        "dept_name_zh": dept.dept_name_zh,
+        "dept_name_en": dept.dept_name_en,
+        "created_at": dept.created_at.isoformat() if dept.created_at else None,
+        "updated_at": dept.updated_at.isoformat() if dept.updated_at else None,
+    }
+
+
+@router.delete("/admin/departments/{dept_id}")
+async def delete_department(
+    dept_id: int,
+    force: bool = Query(False, description="強制刪除並解除關聯設備與管理員的部門設定"),
+    db: Session = Depends(get_db),
+    token: dict = Depends(verify_token)
+):
+    _require_department_admin(token)
+    dept = db.query(Department).filter(Department.dept_id == dept_id).first()
+    if not dept:
+        raise HTTPException(status_code=404, detail="找不到指定部門")
+
+    dev_cnt = db.query(Device).filter(Device.department_code == dept.dept_code).count()
+    user_cnt = db.query(AdminUser).filter(AdminUser.department_code == dept.dept_code).count()
+
+    if (dev_cnt > 0 or user_cnt > 0) and not force:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"此部門目前仍有 {dev_cnt} 台設備與 {user_cnt} 位帳號使用中，請勾選「強制刪除並解除關聯」後再操作。"
+        )
+
+    if dev_cnt > 0:
+        db.query(Device).filter(Device.department_code == dept.dept_code).update(
+            {Device.department_code: None}, synchronize_session=False
+        )
+    if user_cnt > 0:
+        db.query(AdminUser).filter(AdminUser.department_code == dept.dept_code).update(
+            {AdminUser.department_code: None}, synchronize_session=False
+        )
+
+    db.delete(dept)
+    db.commit()
+    return {
+        "status": "success",
+        "cleared_devices": dev_cnt,
+        "cleared_users": user_cnt,
+    }
 
 @router.post("/admin/users")
 async def create_user(data: dict, db: Session = Depends(get_db), token: dict = Depends(verify_token)):

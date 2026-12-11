@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import {
   LayoutDashboard, Package, Smartphone, Users,
-  Settings, LogOut, Menu, ShieldCheck
+  Settings, LogOut, Menu, ShieldCheck, Building2
 } from 'lucide-react';
 import Login from './components/Auth/Login';
 import ForgotPassword from './components/User/ForgotPassword';
@@ -11,6 +11,7 @@ import DeviceMonitoring from './components/Devices/DeviceMonitoring';
 import SystemSettings from './components/Settings/SystemSettings';
 import StoreManagement from './components/Store/StoreManagement';
 import UserManagement from './components/User/UserManagement';
+import DepartmentManagement from './components/Departments/DepartmentManagement';
 import AutoLogoutProvider from './components/AutoLogoutProvider';
 import AuthUser from './models/AuthUser';
 import api from './services/api';
@@ -19,15 +20,17 @@ import pkg from '../package.json';
 const FRONTEND_VERSION = pkg.version;
 
 const VIEW_META = {
-  dashboard: { title: '營運儀表板', subtitle: '即時掌握裝置在線狀態、部門分佈與企業商城概況' },
+  dashboard: { title: '營運儀表板', subtitle: '即時掌握裝置在線狀態、部門分佈、App 版本佔比與企業商城概況' },
   store: { title: '企業商城與版本控管', subtitle: '管理企業內部應用程式、發布頻道、定時更新與版本配置' },
   devices: { title: '設備監控中心', subtitle: '依部門篩選平板裝置、檢視電量走勢、Wi-Fi 狀態與遠端控制' },
+  departments: { title: '部門管理', subtitle: '新增、編輯與維護企業部門代碼及關聯設備／帳號統計' },
   users_v2: { title: '帳號與權限管理', subtitle: '設定後台管理員帳號、部門歸屬與 App 存取權限' },
   settings: { title: '系統設定', subtitle: '管理一般參數、安全性策略、API 金鑰與資料庫維護' },
 };
 
 function MainLayout({ setIsAuthenticated }) {
   const [currentView, setCurrentView] = useState('dashboard');
+  const [deviceInitialSearch, setDeviceInitialSearch] = useState('');
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [apiMeta, setApiMeta] = useState({ api_version: null, env: null });
   const user = AuthUser.fromStorage();
@@ -45,10 +48,20 @@ function MainLayout({ setIsAuthenticated }) {
     setIsAuthenticated(false);
   };
 
+  const handleNavigate = (view, options = {}) => {
+    if (view === 'devices') {
+      setDeviceInitialSearch(options.search || '');
+    } else {
+      setDeviceInitialSearch('');
+    }
+    setCurrentView(view);
+  };
+
   const navigation = [
     { name: '營運儀表板', icon: LayoutDashboard, view: 'dashboard' },
     ...(user.isAccessibleLevel(1) ? [{ name: '企業商城', icon: Package, view: 'store' }] : []),
     ...(user.isAccessibleLevel(1) ? [{ name: '設備監控', icon: Smartphone, view: 'devices' }] : []),
+    ...(user.isAccessibleLevel(3) ? [{ name: '部門管理', icon: Building2, view: 'departments' }] : []),
     ...(user.isAccessibleLevel(3) ? [{ name: '帳號管理', icon: Users, view: 'users_v2' }] : []),
     ...(user.isAccessibleLevel(3) ? [{ name: '系統設定', icon: Settings, view: 'settings' }] : []),
   ];
@@ -58,11 +71,16 @@ function MainLayout({ setIsAuthenticated }) {
   const renderContent = () => {
     switch (currentView) {
       case 'dashboard':
-        return <Dashboard onNavigate={setCurrentView} />;
+        return <Dashboard onNavigate={handleNavigate} />;
       case 'store':
         return <StoreManagement />;
       case 'devices':
-        return <DeviceMonitoring />;
+        return <DeviceMonitoring initialSearch={deviceInitialSearch} />;
+      case 'departments':
+        if (!user.isAccessibleLevel(3)) {
+          return <Navigate to="/" replace />;
+        }
+        return <DepartmentManagement />;
       case 'users_v2':
         if (!user.isAccessibleLevel(3)) {
           return <Navigate to="/" replace />;
@@ -71,7 +89,7 @@ function MainLayout({ setIsAuthenticated }) {
       case 'settings':
         return <SystemSettings />;
       default:
-        return <Dashboard onNavigate={setCurrentView} />;
+        return <Dashboard onNavigate={handleNavigate} />;
     }
   };
 
@@ -127,7 +145,7 @@ function MainLayout({ setIsAuthenticated }) {
               <button
                 key={item.name}
                 type="button"
-                onClick={() => setCurrentView(item.view)}
+                onClick={() => handleNavigate(item.view)}
                 title={!sidebarOpen ? item.name : undefined}
                 className={`group flex items-center px-3 py-2.5 text-sm font-medium rounded-xl w-full transition ${
                   active

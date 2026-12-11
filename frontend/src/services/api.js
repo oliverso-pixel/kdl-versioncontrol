@@ -279,6 +279,13 @@ class ApiService {
   // Users Management V2
   async getUsers() { return this.request('/api/v2/admin/users'); }
   async getDepartments() { return this.request('/api/v2/departments'); }
+  async getAdminDepartments() { return this.request('/api/v2/admin/departments'); }
+  async createDepartment(data) { return this.request('/api/v2/admin/departments', { method: 'POST', body: JSON.stringify(data) }); }
+  async updateDepartment(deptId, data) { return this.request(`/api/v2/admin/departments/${deptId}`, { method: 'PUT', body: JSON.stringify(data) }); }
+  async deleteDepartment(deptId, force = false) { return this.request(`/api/v2/admin/departments/${deptId}?force=${force}`, { method: 'DELETE' }); }
+  async getAppVersionDistribution(includeInactive = false) {
+    return this.request(`/api/v2/admin/dashboard/app-version-distribution?include_inactive=${includeInactive}`);
+  }
   async createUser(data) { return this.request('/api/v2/admin/users', { method: 'POST', body: JSON.stringify(data) }); }
   async deleteUser(userId) { return this.request(`/api/v2/admin/users/${userId}`, { method: 'DELETE' }); }
   async toggleUserActiveStatus(userId) { return this.request(`/api/v2/admin/users/${userId}/toggle-active`, { method: 'PATCH' }); }
