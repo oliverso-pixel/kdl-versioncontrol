@@ -14,6 +14,7 @@ const RemoteScreen = ({ device, onClose }) => {
   const [fps, setFps] = useState(0);
   const [latency, setLatency] = useState(0);
   const [isCapturing, setIsCapturing] = useState(false);
+  const [fitMode, setFitMode] = useState('fit'); // 'fit' | 'actual'
   const [connStatus, setConnStatus] = useState('connecting'); // 'connecting' | 'streaming' | 'disconnected'
   const [errorBanner, setErrorBanner] = useState('');
   const [waitHint, setWaitHint] = useState('');
@@ -445,12 +446,18 @@ const RemoteScreen = ({ device, onClose }) => {
   return (
     <div
       id="remote-screen-container"
-      className="fixed inset-0 z-50 bg-black bg-opacity-95 flex items-center justify-center p-4"
+      className={`fixed inset-0 z-[75] !mt-0 bg-black/95 flex items-center justify-center ${
+        isFullscreen ? 'p-0' : 'p-3 sm:p-4'
+      }`}
     >
-      <div className="bg-gray-900 rounded-xl shadow-2xl w-full max-w-6xl flex flex-col max-h-[95vh]">
+      <div
+        className={`bg-gray-900 shadow-2xl w-full flex flex-col overflow-hidden ${
+          isFullscreen ? 'h-full max-w-none rounded-none' : 'max-w-6xl h-[92vh] max-h-[92vh] rounded-xl'
+        }`}
+      >
 
         {/* 標題列 */}
-        <div className="bg-gradient-to-r from-purple-600 to-indigo-600 px-6 py-4 flex justify-between items-center text-white rounded-t-xl">
+        <div className="shrink-0 bg-gradient-to-r from-purple-600 to-indigo-600 px-6 py-4 flex justify-between items-center text-white rounded-t-xl">
           <div>
             <div className="flex items-center gap-2.5">
               <h3 className="text-xl font-bold flex items-center">
@@ -503,7 +510,7 @@ const RemoteScreen = ({ device, onClose }) => {
 
         {/* 錯誤 / 狀態提示條 */}
         {(errorBanner || waitHint) && (
-          <div className="bg-amber-950/90 border-b border-amber-700/60 px-6 py-2.5 flex items-center justify-between gap-3 text-amber-100 text-sm">
+          <div className="shrink-0 bg-amber-950/90 border-b border-amber-700/60 px-6 py-2.5 flex items-center justify-between gap-3 text-amber-100 text-sm">
             <div className="flex items-center gap-2">
               <AlertTriangle size={16} className="text-amber-400 shrink-0" />
               <span>{errorBanner || waitHint}</span>
@@ -519,8 +526,14 @@ const RemoteScreen = ({ device, onClose }) => {
           </div>
         )}
 
-        {/* 畫面顯示區：始終掛載 canvas 確保首幀立即繪製 */}
-        <div className="relative flex-1 overflow-auto bg-gray-800 p-4 flex items-center justify-center min-h-[360px]">
+        {/* 畫面顯示區：始終掛載 canvas 確保首幀立即繪製，並限制高度避免 oversize */}
+        <div
+          className={`relative flex-1 min-h-0 bg-gray-950 flex justify-center ${
+            fitMode === 'fit'
+              ? 'overflow-hidden p-2 sm:p-3 items-center'
+              : 'overflow-auto p-3 items-start'
+          }`}
+        >
           <canvas
             ref={canvasRef}
             onMouseDown={handlePointerStart}
@@ -531,9 +544,9 @@ const RemoteScreen = ({ device, onClose }) => {
             onTouchMove={handlePointerMove}
             onTouchEnd={handlePointerEnd}
             onTouchCancel={handlePointerCancel}
-            className={`max-w-full max-h-full border-2 border-purple-500 rounded shadow-2xl cursor-crosshair select-none touch-none ${
-              isCapturing ? 'block' : 'hidden'
-            }`}
+            className={`border-2 border-purple-500 rounded shadow-2xl cursor-crosshair select-none touch-none ${
+              fitMode === 'fit' ? 'max-w-full max-h-full w-auto h-auto object-contain' : ''
+            } ${isCapturing ? 'block' : 'hidden'}`}
             style={{ imageRendering: 'crisp-edges' }}
           />
           {!isCapturing && (
@@ -546,7 +559,7 @@ const RemoteScreen = ({ device, onClose }) => {
         </div>
 
         {/* 控制列 */}
-        <div className="bg-gray-900 px-6 py-4 border-t border-gray-700 rounded-b-xl">
+        <div className="shrink-0 bg-gray-900 px-6 py-4 border-t border-gray-700 rounded-b-xl">
           <div className="flex flex-wrap items-center justify-between gap-4">
 
             {/* 虛擬按鍵 */}
@@ -610,6 +623,15 @@ const RemoteScreen = ({ device, onClose }) => {
                   <option value={4}>25%</option>
                 </select>
               </label>
+
+              <button
+                type="button"
+                onClick={() => setFitMode((prev) => (prev === 'fit' ? 'actual' : 'fit'))}
+                className="bg-gray-700 hover:bg-gray-600 border border-gray-600 rounded px-2.5 py-1 text-white text-xs transition"
+                title="切換視窗縮放與 1:1 原始像素"
+              >
+                {fitMode === 'fit' ? '適應視窗' : '1:1 原寸'}
+              </button>
             </div>
 
             {/* 重新連線按鈕 */}

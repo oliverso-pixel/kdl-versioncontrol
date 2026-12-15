@@ -386,6 +386,40 @@ class ApiService {
       method: 'DELETE',
     });
   }
+
+  // Enterprise Wi-Fi Profiles, Canary Test & Batch Rollout
+  async getWifiProfiles() {
+    return this.request('/api/v2/admin/wifi-profiles');
+  }
+  async createWifiProfile(data) {
+    return this.request('/api/v2/admin/wifi-profiles', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+  async updateWifiProfile(profileId, data) {
+    return this.request(`/api/v2/admin/wifi-profiles/${profileId}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  }
+  async deleteWifiProfile(profileId) {
+    return this.request(`/api/v2/admin/wifi-profiles/${profileId}`, {
+      method: 'DELETE',
+    });
+  }
+  async testWifiProfile(profileId, payload) {
+    return this.request(`/api/v2/admin/wifi-profiles/${profileId}/test`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+  async deployWifiProfile(profileId, payload) {
+    return this.request(`/api/v2/admin/wifi-profiles/${profileId}/deploy`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
   // System settings
   async getSystemSettings() {
     return this.request('/api/admin/settings');

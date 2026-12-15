@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import {
   LayoutDashboard, Package, Smartphone, Users,
-  Settings, LogOut, Menu, ShieldCheck, Building2, Bell
+  Settings, LogOut, Menu, ShieldCheck, Building2, Bell, Wifi
 } from 'lucide-react';
 import Login from './components/Auth/Login';
 import ForgotPassword from './components/User/ForgotPassword';
@@ -13,6 +13,7 @@ import StoreManagement from './components/Store/StoreManagement';
 import UserManagement from './components/User/UserManagement';
 import DepartmentManagement from './components/Departments/DepartmentManagement';
 import NotificationCenter from './components/Notifications/NotificationCenter';
+import WifiManagement from './components/Wifi/WifiManagement';
 import {
   WebNotificationProvider,
   WebNotificationBell,
@@ -30,6 +31,7 @@ const VIEW_META = {
   store: { title: '企業商城與版本控管', subtitle: '管理企業內部應用程式、發布頻道、定時更新與版本配置' },
   devices: { title: '設備監控中心', subtitle: '依部門篩選平板裝置、檢視電量走勢、Wi-Fi 狀態與遠端控制' },
   notifications: { title: '訊息通知中心', subtitle: '選擇全部裝置、指定裝置、部門或用戶推送通知並追蹤送達狀態' },
+  wifi: { title: 'Wi-Fi 設定檔管理', subtitle: '集中管理企業 Wi-Fi 名稱與加密密碼，支援單機連線測試（失敗自動回滾）與批次發佈' },
   departments: { title: '部門管理', subtitle: '新增、編輯與維護企業部門代碼及關聯設備／帳號統計' },
   users_v2: { title: '帳號與權限管理', subtitle: '設定後台管理員帳號、部門歸屬與 App 存取權限' },
   settings: { title: '系統設定', subtitle: '管理一般參數、安全性策略、API 金鑰與資料庫維護' },
@@ -69,6 +71,7 @@ function MainLayout({ setIsAuthenticated }) {
     ...(user.isAccessibleLevel(1) ? [{ name: '企業商城', icon: Package, view: 'store' }] : []),
     ...(user.isAccessibleLevel(1) ? [{ name: '設備監控', icon: Smartphone, view: 'devices' }] : []),
     ...(user.isAccessibleLevel(1) ? [{ name: '訊息通知', icon: Bell, view: 'notifications' }] : []),
+    ...(user.isAccessibleLevel(3) ? [{ name: 'Wi-Fi 管理', icon: Wifi, view: 'wifi' }] : []),
     ...(user.isAccessibleLevel(3) ? [{ name: '部門管理', icon: Building2, view: 'departments' }] : []),
     ...(user.isAccessibleLevel(3) ? [{ name: '帳號管理', icon: Users, view: 'users_v2' }] : []),
     ...(user.isAccessibleLevel(3) ? [{ name: '系統設定', icon: Settings, view: 'settings' }] : []),
@@ -86,6 +89,11 @@ function MainLayout({ setIsAuthenticated }) {
         return <DeviceMonitoring initialSearch={deviceInitialSearch} />;
       case 'notifications':
         return <NotificationCenter />;
+      case 'wifi':
+        if (!user.isAccessibleLevel(3)) {
+          return <Navigate to="/" replace />;
+        }
+        return <WifiManagement />;
       case 'departments':
         if (!user.isAccessibleLevel(3)) {
           return <Navigate to="/" replace />;

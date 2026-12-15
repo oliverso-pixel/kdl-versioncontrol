@@ -106,6 +106,10 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
   const [newLockPassword, setNewLockPassword] = useState('');
   const [confirmLockPassword, setConfirmLockPassword] = useState('');
   const [showSwitchWifi, setShowSwitchWifi] = useState(false);
+  const [wifiProfiles, setWifiProfiles] = useState([]);
+  const [switchWifiMode, setSwitchWifiMode] = useState('profile'); // 'profile' | 'manual'
+  const [selectedWifiProfileId, setSelectedWifiProfileId] = useState('');
+  const [allowSameSsid, setAllowSameSsid] = useState(false);
   const [wifiName, setWifiName] = useState('');
   const [wifiPassword, setWifiPassword] = useState('')
 
@@ -146,9 +150,19 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
     fetchStoreApps();
     fetchDepartments();
     fetchAssignableUsers();
+    fetchWifiProfiles();
     const interval = setInterval(fetchDevices, 10000);
     return () => clearInterval(interval);
   }, []);
+
+  const fetchWifiProfiles = async () => {
+    try {
+      const res = await api.getWifiProfiles();
+      setWifiProfiles(Array.isArray(res?.profiles) ? res.profiles : []);
+    } catch (err) {
+      console.error('載入 Wi-Fi 清單失敗:', err);
+    }
+  };
 
   const fetchAssignableUsers = async () => {
     try {
@@ -466,8 +480,32 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
     }
   };
 
+  const openSwitchWifiModal = async () => {
+    setAllowSameSsid(false);
+    setWifiName('');
+    setWifiPassword('');
+    let list = wifiProfiles;
+    try {
+      const res = await api.getWifiProfiles();
+      list = Array.isArray(res?.profiles) ? res.profiles : [];
+      setWifiProfiles(list);
+    } catch (_) {}
+    const activeProfiles = list.filter((p) => p.is_active);
+    if (activeProfiles.length > 0) {
+      setSwitchWifiMode('profile');
+      const preferred = activeProfiles.find((p) => p.ssid !== currentWifi) || activeProfiles[0];
+      setSelectedWifiProfileId(String(preferred.id));
+    } else {
+      setSwitchWifiMode('manual');
+      setSelectedWifiProfileId('');
+    }
+    setShowSwitchWifi(true);
+  };
+
   const closeSwitchWifi = () => {
     setShowSwitchWifi(false);
+    setSelectedWifiProfileId('');
+    setAllowSameSsid(false);
     setWifiName('');
     setWifiPassword('');   // 密碼不留在畫面狀態裡
   };
@@ -476,19 +514,45 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
   const wifiNameBytes = new TextEncoder().encode(wifiName).length;
   const wifiNameOk = wifiNameBytes >= 1 && wifiNameBytes <= 32;
   const wifiPasswordOk = wifiPassword === '' || /^[ -~]{8,63}$/.test(wifiPassword);
+  const selectedWifiProfile = wifiProfiles.find((p) => String(p.id) === String(selectedWifiProfileId)) || null;
+  const effectiveSwitchSsid = switchWifiMode === 'profile' ? (selectedWifiProfile?.ssid || '') : wifiName;
+  const isSameAsCurrentWifi = Boolean(effectiveSwitchSsid && currentWifi && effectiveSwitchSsid === currentWifi);
+  const canSubmitSwitchWifi = switchWifiMode === 'profile'
+    ? Boolean(
+        selectedWifiProfile &&
+        (!isSameAsCurrentWifi || (allowSameSsid && selectedWifiProfile.security_type !== 'OPEN'))
+      )
+    : Boolean(
+        wifiNameOk &&
+        wifiPasswordOk &&
+        (!isSameAsCurrentWifi || (allowSameSsid && wifiPassword !== ''))
+      );
 
   const handleSwitchWifi = async () => {
-    if (!wifiNameOk || !wifiPasswordOk) return;
+    if (!canSubmitSwitchWifi) return;
     const label = selectedDevice.notes || selectedDevice.device_model || selectedDevice.android_id;
-    if (!window.confirm(`確定要把設備「${label}」(${selectedDevice.android_id}) 轉去 Wi-Fi「${wifiName}」嗎？\n設備會暫時離線。如果在新 Wi-Fi 上連不到後台，約 90 秒後會自動轉回原本的 Wi-Fi。`)) return;
+    const targetName = switchWifiMode === 'profile'
+      ? `${selectedWifiProfile.name} (${selectedWifiProfile.ssid})`
+      : wifiName;
+    if (!window.confirm(`確定要把設備「${label}」(${selectedDevice.android_id}) 轉去 Wi-Fi「${targetName}」嗎？\n設備會暫時離線。如果在新 Wi-Fi 上連不到後台，約 90 秒後會自動轉回原本的 Wi-Fi。`)) return;
     try {
-      await api.sendDeviceCommandV2(selectedDevice.android_id, {
-        action: 'DC_switch_wifi',
-        task_id: `task_${Date.now()}`,
-        target_app: 'com.kowloondairy.mdmapp',
-        ssid: wifiName,
-        wifi_password: wifiPassword,
-      });
+      const payload = switchWifiMode === 'profile'
+        ? {
+            action: 'DC_switch_wifi',
+            task_id: `task_${Date.now()}`,
+            target_app: 'com.kowloondairy.mdmapp',
+            wifi_profile_id: Number(selectedWifiProfile.id),
+            allow_same_ssid: Boolean(allowSameSsid && isSameAsCurrentWifi),
+          }
+        : {
+            action: 'DC_switch_wifi',
+            task_id: `task_${Date.now()}`,
+            target_app: 'com.kowloondairy.mdmapp',
+            ssid: wifiName,
+            wifi_password: wifiPassword,
+            allow_same_ssid: Boolean(allowSameSsid && isSameAsCurrentWifi),
+          };
+      await api.sendDeviceCommandV2(selectedDevice.android_id, payload);
       closeSwitchWifi();
       alert('✅ 指令已送出。設備會暫時離線，約 2 分鐘內重新上線；屆時「Wi-Fi」會顯示結果（新名稱 = 成功，舊名稱 = 已轉回）。');
     } catch (err) {
@@ -821,6 +885,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
   const deactivatedCount = allDevices.length - activeDevicesList.length;
 
   return (
+    <>
     <div className="space-y-6">
       <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5">
         <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
@@ -1095,10 +1160,11 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
           </div>
         )}
       </div>
+    </div>
 
       {/* ===================== 修改設備資訊 Modal ===================== */}
       {showEditModal && (
-        <div className="fixed z-20 inset-0 overflow-y-auto bg-slate-950/40 backdrop-blur-sm flex items-center justify-center p-4">
+        <div className="fixed z-50 inset-0 !mt-0 overflow-y-auto bg-slate-950/40 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl p-6 border border-slate-200">
             <h3 className="text-lg font-bold text-slate-900 mb-4">修改設備資訊與部門</h3>
             <form onSubmit={handleEditSubmit} className="space-y-4">
@@ -1195,7 +1261,8 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
           }`;
 
         return (
-        <div className="fixed z-10 inset-0 overflow-y-auto bg-slate-950/50 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
+        <>
+        <div className="fixed z-50 inset-0 !mt-0 overflow-y-auto bg-slate-950/50 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
           <div className="bg-white rounded-[1.75rem] max-w-5xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[92vh] border border-slate-200">
             {/* Header */}
             <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 px-6 py-4 flex items-center justify-between gap-4 text-white">
@@ -1413,7 +1480,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                           <button
                             disabled={!canSwitchWifi}
                             title={switchWifiBlockedReason}
-                            onClick={() => setShowSwitchWifi(true)}
+                            onClick={openSwitchWifiModal}
                             className={`bg-sky-50 text-sky-700 hover:bg-sky-100 p-3.5 rounded-2xl flex flex-col items-center justify-center border border-sky-200 transition ${!canSwitchWifi ? 'opacity-50 cursor-not-allowed filter grayscale' : 'hover:-translate-y-0.5 shadow-sm'}`}
                           >
                             <Wifi className="w-5 h-5 mb-1.5" />
@@ -1932,47 +1999,132 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                   liveDevice={liveDevice || selectedDevice}
                 />
               )}
+            </div>
+          </div>
+        </div>
 
-              {/* ===== 跨分頁共用的操作子彈窗 ===== */}
+              {/* ===== 跨分頁共用的操作子彈窗（移出 space-y-5 外避免上方白邊） ===== */}
               {showSwitchWifi && (
-                <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 px-4">
-                  <div className="bg-white rounded-2xl shadow-xl w-full max-w-sm p-6">
+                <div className="fixed inset-0 z-[70] !mt-0 flex items-center justify-center bg-black/50 px-4">
+                  <div className="bg-white rounded-2xl shadow-xl w-full max-w-md p-6">
                     <h4 className="font-bold text-gray-800 mb-1">轉 Wi-Fi</h4>
-                    <p className="text-xs text-gray-500 mb-4 break-all">
+                    <p className="text-xs text-gray-500 mb-3 break-all">
                       設備：{selectedDevice.notes || selectedDevice.device_model} ({selectedDevice.android_id})<br />
                       目前 Wi-Fi：{currentWifi || '未知'}
                     </p>
-                    <label className="block text-sm text-gray-700 mb-1" htmlFor="switch-wifi-name">Wi-Fi 名稱</label>
-                    <input
-                      id="switch-wifi-name"
-                      type="text"
-                      autoComplete="off"
-                      autoFocus
-                      value={wifiName}
-                      onChange={(e) => setWifiName(e.target.value)}
-                      className="w-full border border-gray-300 rounded-lg p-2 text-sm focus:ring-sky-500"
-                    />
-                    {wifiName !== '' && !wifiNameOk && <p className="text-xs text-red-600 mt-1">名稱太長（中文字每個算 3 個字元，上限 32）</p>}
-                    {wifiName !== '' && wifiName === currentWifi && <p className="text-xs text-red-600 mt-1">設備已經連著這個 Wi-Fi</p>}
-                    <label className="block text-sm text-gray-700 mb-1 mt-3" htmlFor="switch-wifi-password">Wi-Fi 密碼</label>
-                    <input
-                      id="switch-wifi-password"
-                      type="text"
-                      autoComplete="off"
-                      maxLength={63}
-                      value={wifiPassword}
-                      onChange={(e) => setWifiPassword(e.target.value)}
-                      className="w-full border border-gray-300 rounded-lg p-2 text-sm font-mono focus:ring-sky-500"
-                    />
-                    {!wifiPasswordOk && <p className="text-xs text-red-600 mt-1">密碼要 8 到 63 個半形字元</p>}
-                    <p className="text-xs text-gray-500 mt-2">
-                      密碼可以留空：沒有密碼的 Wi-Fi，或設備已經儲存過的 Wi-Fi。<br />
-                      在新 Wi-Fi 上連不到後台，設備約 90 秒後會自動轉回原本的 Wi-Fi。系統不會保存這組密碼。
+
+                    <div className="grid grid-cols-2 gap-2 mb-4">
+                      <button
+                        type="button"
+                        onClick={() => { setSwitchWifiMode('profile'); setAllowSameSsid(false); }}
+                        className={`py-2 px-3 rounded-xl text-xs font-semibold border transition ${
+                          switchWifiMode === 'profile'
+                            ? 'bg-sky-600 text-white border-sky-600'
+                            : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                        }`}
+                      >
+                        從 Wi-Fi 列表選取
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setSwitchWifiMode('manual'); setAllowSameSsid(false); }}
+                        className={`py-2 px-3 rounded-xl text-xs font-semibold border transition ${
+                          switchWifiMode === 'manual'
+                            ? 'bg-sky-600 text-white border-sky-600'
+                            : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                        }`}
+                      >
+                        手動輸入
+                      </button>
+                    </div>
+
+                    {switchWifiMode === 'profile' ? (
+                      <div className="space-y-3">
+                        <div>
+                          <label className="block text-sm text-gray-700 mb-1" htmlFor="switch-wifi-profile">
+                            選擇企業 Wi-Fi 設定檔
+                          </label>
+                          <select
+                            id="switch-wifi-profile"
+                            value={selectedWifiProfileId}
+                            onChange={(e) => { setSelectedWifiProfileId(e.target.value); setAllowSameSsid(false); }}
+                            className="w-full border border-gray-300 rounded-lg p-2 text-sm bg-white focus:ring-sky-500"
+                          >
+                            <option value="">請選擇 Wi-Fi 設定檔...</option>
+                            {wifiProfiles.filter((p) => p.is_active).map((p) => (
+                              <option key={p.id} value={String(p.id)}>
+                                {p.name} ({p.ssid}) · {p.test_status === 'passed' ? '✅ 已驗證' : p.test_status === 'failed' ? '❌ 測試失敗' : '⚠️ 未測試'}
+                              </option>
+                            ))}
+                          </select>
+                          {wifiProfiles.filter((p) => p.is_active).length === 0 && (
+                            <p className="text-xs text-amber-700 mt-1.5">
+                              目前尚無已儲存的 Wi-Fi 設定檔，請改用「手動輸入」或先至「Wi-Fi 管理」新增。
+                            </p>
+                          )}
+                        </div>
+                        {selectedWifiProfile && (
+                          <div className="rounded-lg bg-slate-50 border border-slate-200 p-2.5 text-xs text-slate-600 space-y-1">
+                            <div>SSID：<span className="font-mono font-semibold text-slate-800">{selectedWifiProfile.ssid}</span>（{selectedWifiProfile.security_type === 'OPEN' ? '開放網路' : '已儲存加密密碼'}）</div>
+                            {selectedWifiProfile.test_status !== 'passed' && (
+                              <div className="text-amber-700">提醒：此設定檔尚未在「Wi-Fi 管理」通過單機測試驗證。</div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="space-y-3">
+                        <div>
+                          <label className="block text-sm text-gray-700 mb-1" htmlFor="switch-wifi-name">Wi-Fi 名稱</label>
+                          <input
+                            id="switch-wifi-name"
+                            type="text"
+                            autoComplete="off"
+                            autoFocus
+                            value={wifiName}
+                            onChange={(e) => setWifiName(e.target.value)}
+                            className="w-full border border-gray-300 rounded-lg p-2 text-sm focus:ring-sky-500"
+                          />
+                          {wifiName !== '' && !wifiNameOk && <p className="text-xs text-red-600 mt-1">名稱太長（中文字每個算 3 個字元，上限 32）</p>}
+                        </div>
+                        <div>
+                          <label className="block text-sm text-gray-700 mb-1" htmlFor="switch-wifi-password">Wi-Fi 密碼</label>
+                          <input
+                            id="switch-wifi-password"
+                            type="text"
+                            autoComplete="off"
+                            maxLength={63}
+                            value={wifiPassword}
+                            onChange={(e) => setWifiPassword(e.target.value)}
+                            className="w-full border border-gray-300 rounded-lg p-2 text-sm font-mono focus:ring-sky-500"
+                          />
+                          {!wifiPasswordOk && <p className="text-xs text-red-600 mt-1">密碼要 8 到 63 個半形字元</p>}
+                        </div>
+                      </div>
+                    )}
+
+                    {isSameAsCurrentWifi && (
+                      <div className="mt-3 rounded-lg bg-amber-50 border border-amber-200 p-2.5 text-xs text-amber-900 space-y-1.5">
+                        <div>設備目前已經連著「{currentWifi}」。</div>
+                        <label className="flex items-start gap-2 font-medium cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={allowSameSsid}
+                            onChange={(e) => setAllowSameSsid(e.target.checked)}
+                            className="mt-0.5 rounded border-amber-400"
+                          />
+                          <span>允許原地套用新密碼並重連（必須提供非空密碼；失敗將從裝置加密保險箱還原舊密碼）</span>
+                        </label>
+                      </div>
+                    )}
+
+                    <p className="text-xs text-gray-500 mt-3 leading-relaxed">
+                      在新 Wi-Fi 上連不到後台時，裝置約 90 秒後會自動退回上次成功連線的 Wi-Fi 設定。
                     </p>
                     <div className="mt-5 flex justify-end gap-2">
                       <button onClick={closeSwitchWifi} className="px-4 py-2 rounded-lg text-sm border border-gray-300 text-gray-700 hover:bg-gray-50">取消</button>
                       <button
-                        disabled={!wifiNameOk || !wifiPasswordOk || wifiName === currentWifi}
+                        disabled={!canSubmitSwitchWifi}
                         onClick={handleSwitchWifi}
                         className="px-4 py-2 rounded-lg text-sm font-medium bg-sky-600 text-white hover:bg-sky-700 disabled:opacity-50 disabled:cursor-not-allowed"
                       >
@@ -1984,7 +2136,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
               )}
 
               {showResetPassword && (
-                <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 px-4">
+                <div className="fixed inset-0 z-[70] !mt-0 flex items-center justify-center bg-black/50 px-4">
                   <div className="bg-white rounded-2xl shadow-xl w-full max-w-md p-6">
                     <h4 className="font-bold text-gray-800 mb-1">鎖定畫面密碼管理</h4>
                     <p className="text-xs text-gray-500 mb-4 break-all">
@@ -2110,7 +2262,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                 const hasSqlTable = sqlData && Array.isArray(sqlData.columns) && Array.isArray(sqlData.rows);
 
                 return (
-                  <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 px-4">
+                  <div className="fixed inset-0 z-[70] !mt-0 flex items-center justify-center bg-black/50 px-4">
                     <div className="bg-white rounded-2xl shadow-xl w-full max-w-3xl p-6 max-h-[90vh] overflow-y-auto">
                       <h4 className="font-bold text-gray-800 mb-1">查詢 App 資料 (get_app_data)</h4>
                       <p className="text-xs text-gray-500 mb-4 break-all">
@@ -2362,9 +2514,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                   </div>
                 );
               })()}
-            </div>
-          </div>
-        </div>
+        </>
         );
       })()}
 
@@ -2384,7 +2534,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
         initialDraft={apAnchorDraft}
         onSaved={() => fetchDevices()}
       />
-    </div>
+    </>
   );
 };
 

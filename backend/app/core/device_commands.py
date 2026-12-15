@@ -75,6 +75,7 @@ def prepare_admin_command(command: dict, operator: dict, tablet: Optional[dict] 
     elif action == SWITCH_WIFI_ACTION:
         ssid = command.get("ssid")
         wifi_password = command.get("wifi_password")
+        allow_same_ssid = bool(command.get("allow_same_ssid", False))
         if wifi_password is None:
             wifi_password = ""
         if not _is_valid_wifi_name(ssid):
@@ -82,10 +83,18 @@ def prepare_admin_command(command: dict, operator: dict, tablet: Optional[dict] 
         if not _is_valid_wifi_password(wifi_password):
             raise CommandRejected(422, "The Wi-Fi password must be empty or 8 to 63 characters")
         if tablet and tablet.get("current_wifi") == ssid:
-            raise CommandRejected(409, "The tablet is already on this Wi-Fi")
+            if not allow_same_ssid:
+                raise CommandRejected(409, "The tablet is already on this Wi-Fi")
+            if wifi_password == "":
+                raise CommandRejected(422, "Updating the current Wi-Fi requires a non-empty password")
         to_device.pop("wifi_password", None)
-        # The name is sealed in too, so it cannot be changed on the way.
-        to_device["wifi_password_enc"] = _seal("wifi", {"p": wifi_password, "s": ssid}, tablet)
+        to_device.pop("wifi_profile_id", None)
+        to_device.pop("allow_same_ssid", None)
+        # The name and optional same-SSID flag are sealed in too, so they cannot be tampered with on the way.
+        sealed_fields = {"p": wifi_password, "s": ssid}
+        if allow_same_ssid:
+            sealed_fields["f"] = True
+        to_device["wifi_password_enc"] = _seal("wifi", sealed_fields, tablet)
 
     for_history = {
         key: (HIDDEN if key in SENSITIVE_KEYS else value)

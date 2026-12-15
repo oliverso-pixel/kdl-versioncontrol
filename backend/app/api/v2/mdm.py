@@ -15,11 +15,18 @@ from ...core.utils import (
 )
 from ...core.redis_manager import redis_manager
 from ...core.geocoder import reverse_geocode_zh
-from ...core.device_commands import CommandRejected, SUPERUSER_ONLY_ACTIONS, prepare_admin_command
+from ...core.device_commands import (
+    CommandRejected,
+    SUPERUSER_ONLY_ACTIONS,
+    prepare_admin_command,
+    _is_valid_wifi_name,
+    _is_valid_wifi_password,
+)
+from ...core.wifi_profile_crypto import encrypt_wifi_password, decrypt_wifi_password
 from ...models import (
     Device, Application, Branch, Version, SystemSetting,
     UpdateLog, AdminUser, MdmNotification, MdmNotificationDelivery, MdmNotificationWebAck,
-    WifiApAnchor,
+    WifiApAnchor, WifiProfile,
 )
 from ...models.department import Department
 import json
@@ -1367,6 +1374,19 @@ async def device_websocket(
                                         delivered_at = COALESCE(delivered_at, NOW())
                                     WHERE task_id = :t_id
                                 """), {"t_id": task_id})
+                            elif action == "DC_switch_wifi" and task_id:
+                                tested_profile = db.query(WifiProfile).filter(
+                                    WifiProfile.last_test_task_id == task_id
+                                ).first()
+                                if tested_profile:
+                                    res_msg = str(result_data.get("message") or result_data.get("msg") or "").strip()
+                                    tested_profile.last_test_at = hkt_naive_now()
+                                    if status == "completed":
+                                        tested_profile.test_status = "passed"
+                                        tested_profile.last_test_message = res_msg or "測試連線成功並已連回後台"
+                                    else:
+                                        tested_profile.test_status = "failed"
+                                        tested_profile.last_test_message = res_msg or "連線失敗（已自動回滾）"
                         db.commit()
                         logger.info(f"📝 [MDM WS 指令回報] 設備 {android_id} | 任務 {task_id} ({action}) | 狀態: {status}")
                         
@@ -1480,6 +1500,27 @@ async def send_admin_command(
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+
+    if command.get("action") == "DC_switch_wifi" and command.get("wifi_profile_id") not in (None, ""):
+        if not token_payload.get("is_superuser"):
+            raise HTTPException(status_code=403, detail="Only a superuser can send this command")
+        try:
+            profile_id = int(command["wifi_profile_id"])
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="Invalid wifi_profile_id")
+        profile = db.query(WifiProfile).filter(WifiProfile.id == profile_id).first()
+        if not profile:
+            raise HTTPException(status_code=404, detail="找不到指定的 Wi-Fi 設定檔")
+        command = dict(command)
+        command["ssid"] = profile.ssid
+        if profile.security_type == "OPEN" or not profile.password_enc:
+            command["wifi_password"] = ""
+        else:
+            try:
+                command["wifi_password"] = decrypt_wifi_password(profile.password_enc)
+            except ValueError as exc:
+                raise HTTPException(status_code=500, detail=str(exc))
+
     # 規則檢查（誰可以發、格式），並取得一份「可安全寫入歷史」的副本（密碼/密鑰已遮蔽）
     uses_nonce = command.get("action") in SUPERUSER_ONLY_ACTIONS
     try:
@@ -3426,3 +3467,389 @@ async def delete_indoor_ap_anchor(
     db.delete(anchor)
     db.commit()
     return {"status": "success"}
+
+
+# ----------------- 企業 Wi-Fi 設定檔管理、單機測試與批次發佈 ----------------- #
+
+
+class WifiProfileCreatePayload(BaseModel):
+    name: str
+    ssid: str
+    security_type: str = "WPA2"  # WPA2 | OPEN
+    password: Optional[str] = None
+    description: Optional[str] = None
+    is_active: bool = True
+
+
+class WifiProfileUpdatePayload(BaseModel):
+    name: str
+    ssid: str
+    security_type: str = "WPA2"
+    password: Optional[str] = None  # 編輯時為 None 或空字串且原為 WPA2 時保留舊密碼
+    description: Optional[str] = None
+    is_active: bool = True
+
+
+class WifiProfileTestPayload(BaseModel):
+    android_id: str
+    allow_same_ssid: bool = False
+
+
+class WifiProfileDeployPayload(BaseModel):
+    target_type: str = "devices"  # devices | department | all_online
+    device_ids: List[str] = []
+    department_code: Optional[str] = None
+    allow_same_ssid: bool = False
+    force_untested: bool = False
+
+
+def _serialize_wifi_profile(p: WifiProfile, connected_count: int = 0) -> dict:
+    return {
+        "id": p.id,
+        "name": p.name,
+        "ssid": p.ssid,
+        "security_type": p.security_type or "WPA2",
+        "has_password": bool(p.password_enc),
+        "description": p.description,
+        "is_active": bool(p.is_active),
+        "test_status": p.test_status or "untested",
+        "last_test_device_id": p.last_test_device_id,
+        "last_test_task_id": p.last_test_task_id,
+        "last_test_at": hkt_naive_to_iso(p.last_test_at),
+        "last_test_message": p.last_test_message,
+        "updated_by": p.updated_by,
+        "connected_device_count": connected_count,
+        "created_at": hkt_naive_to_iso(p.created_at),
+        "updated_at": hkt_naive_to_iso(p.updated_at),
+    }
+
+
+def _require_superuser(token_payload: dict):
+    if not token_payload.get("is_superuser"):
+        raise HTTPException(status_code=403, detail="僅超級管理員可管理或發佈 Wi-Fi 設定檔")
+
+
+@router.get("/admin/wifi-profiles")
+async def list_wifi_profiles(
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(verify_token),
+):
+    """[V2 Web Panel] 取得所有 Wi-Fi 設定檔（含密碼加密狀態、驗證狀態與目前連線裝置數）"""
+    profiles = db.query(WifiProfile).order_by(WifiProfile.name.asc(), WifiProfile.id.asc()).all()
+    ssid_counts: Dict[str, int] = {}
+    for aid, wifi_name in ws_manager.current_wifi.items():
+        if wifi_name and aid in ws_manager.active_devices:
+            ssid_counts[wifi_name] = ssid_counts.get(wifi_name, 0) + 1
+    return {
+        "profiles": [_serialize_wifi_profile(p, ssid_counts.get(p.ssid, 0)) for p in profiles]
+    }
+
+
+@router.post("/admin/wifi-profiles")
+async def create_wifi_profile(
+    payload: WifiProfileCreatePayload,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(verify_token),
+):
+    """[V2 Web Panel] 新增 Wi-Fi 設定檔（僅超級管理員）"""
+    _require_superuser(token_payload)
+
+    name = (payload.name or "").strip()
+    ssid = (payload.ssid or "").strip()
+    sec_type = (payload.security_type or "WPA2").strip().upper()
+    if not name:
+        raise HTTPException(status_code=422, detail="請輸入設定檔名稱")
+    if not _is_valid_wifi_name(ssid):
+        raise HTTPException(status_code=422, detail="Wi-Fi 名稱 (SSID) 需為 1 至 32 bytes 的有效字元")
+    if sec_type not in ("WPA2", "OPEN"):
+        raise HTTPException(status_code=422, detail="加密方式僅支援 WPA2 或 OPEN")
+
+    raw_pw = payload.password or ""
+    if sec_type == "OPEN":
+        pw_enc = None
+    else:
+        if not raw_pw or not _is_valid_wifi_password(raw_pw):
+            raise HTTPException(status_code=422, detail="WPA2 密碼需為 8 至 63 個半形可列印字元")
+        pw_enc = encrypt_wifi_password(raw_pw)
+
+    profile = WifiProfile(
+        name=name,
+        ssid=ssid,
+        security_type=sec_type,
+        password_enc=pw_enc,
+        description=(payload.description or "").strip() or None,
+        is_active=bool(payload.is_active),
+        test_status="untested",
+        updated_by=str(token_payload.get("sub") or "admin"),
+    )
+    db.add(profile)
+    db.commit()
+    db.refresh(profile)
+    return {"status": "success", "profile": _serialize_wifi_profile(profile)}
+
+
+@router.put("/admin/wifi-profiles/{profile_id}")
+async def update_wifi_profile(
+    profile_id: int,
+    payload: WifiProfileUpdatePayload,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(verify_token),
+):
+    """[V2 Web Panel] 編輯 Wi-Fi 設定檔；若修改 SSID / 加密方式 / 密碼，自動重設為待驗證狀態"""
+    _require_superuser(token_payload)
+
+    profile = db.query(WifiProfile).filter(WifiProfile.id == profile_id).first()
+    if not profile:
+        raise HTTPException(status_code=404, detail="找不到指定 Wi-Fi 設定檔")
+
+    name = (payload.name or "").strip()
+    ssid = (payload.ssid or "").strip()
+    sec_type = (payload.security_type or "WPA2").strip().upper()
+    if not name:
+        raise HTTPException(status_code=422, detail="請輸入設定檔名稱")
+    if not _is_valid_wifi_name(ssid):
+        raise HTTPException(status_code=422, detail="Wi-Fi 名稱 (SSID) 需為 1 至 32 bytes 的有效字元")
+    if sec_type not in ("WPA2", "OPEN"):
+        raise HTTPException(status_code=422, detail="加密方式僅支援 WPA2 或 OPEN")
+
+    credentials_changed = (ssid != profile.ssid) or (sec_type != profile.security_type)
+
+    if sec_type == "OPEN":
+        profile.password_enc = None
+    else:
+        if payload.password is not None and payload.password != "":
+            if not _is_valid_wifi_password(payload.password):
+                raise HTTPException(status_code=422, detail="WPA2 密碼需為 8 至 63 個半形可列印字元")
+            profile.password_enc = encrypt_wifi_password(payload.password)
+            credentials_changed = True
+        elif not profile.password_enc:
+            raise HTTPException(status_code=422, detail="首次設為 WPA2 時必須輸入密碼")
+
+    profile.name = name
+    profile.ssid = ssid
+    profile.security_type = sec_type
+    profile.description = (payload.description or "").strip() or None
+    profile.is_active = bool(payload.is_active)
+    profile.updated_by = str(token_payload.get("sub") or "admin")
+
+    if credentials_changed:
+        profile.test_status = "untested"
+        profile.last_test_task_id = None
+        profile.last_test_device_id = None
+        profile.last_test_at = None
+        profile.last_test_message = "設定或密碼已變更，請重新進行單機測試驗證"
+
+    db.commit()
+    db.refresh(profile)
+    return {"status": "success", "profile": _serialize_wifi_profile(profile)}
+
+
+@router.delete("/admin/wifi-profiles/{profile_id}")
+async def delete_wifi_profile(
+    profile_id: int,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(verify_token),
+):
+    """[V2 Web Panel] 刪除 Wi-Fi 設定檔"""
+    _require_superuser(token_payload)
+
+    profile = db.query(WifiProfile).filter(WifiProfile.id == profile_id).first()
+    if not profile:
+        raise HTTPException(status_code=404, detail="找不到指定 Wi-Fi 設定檔")
+    db.delete(profile)
+    db.commit()
+    return {"status": "success"}
+
+
+async def _dispatch_wifi_switch_to_device(
+    device: Device,
+    profile: WifiProfile,
+    plain_password: str,
+    allow_same_ssid: bool,
+    token_payload: dict,
+    db: Session,
+    task_prefix: str = "wifiprofile",
+) -> tuple[bool, Optional[str], str]:
+    """封裝並派送 DC_switch_wifi 指令至單一設備，回傳 (ok, task_id, reason)"""
+    android_id = device.android_id
+    if android_id not in ws_manager.active_devices or not device.is_online:
+        return False, None, "設備離線中"
+
+    task_id = f"{task_prefix}_{profile.id}_{int(get_hkt_now().timestamp()*1000)}_{secrets.token_hex(2)}"
+    raw_cmd = {
+        "action": "DC_switch_wifi",
+        "task_id": task_id,
+        "target_app": "com.kowloondairy.mdmapp",
+        "ssid": profile.ssid,
+        "wifi_password": plain_password,
+        "allow_same_ssid": bool(allow_same_ssid),
+        "wifi_profile_id": profile.id,
+    }
+    try:
+        to_device, history_command = prepare_admin_command(raw_cmd, token_payload, {
+            "android_id": android_id,
+            "public_key": ws_manager.reset_public_key.get(android_id),
+            "nonce": ws_manager.reset_nonce.get(android_id),
+            "current_wifi": ws_manager.current_wifi.get(android_id),
+        })
+    except CommandRejected as rej:
+        return False, None, rej.detail
+
+    ws_manager.reset_nonce.pop(android_id, None)
+    sent = await ws_manager.send_command(android_id, to_device)
+    status_str = "sent" if sent else "offline_failed"
+    result_data = {
+        "status": status_str,
+        "command_payload": history_command,
+        "message": "指令已發送至設備" if sent else "設備離線，指令發送失敗",
+    }
+    try:
+        db.execute(text("""
+            INSERT INTO device_command_results (device_id, task_id, action, result_data, created_at)
+            VALUES (:d_id, :t_id, :act, :res, NOW())
+        """), {
+            "d_id": device.id,
+            "t_id": task_id,
+            "act": "DC_switch_wifi",
+            "res": json.dumps(result_data, ensure_ascii=False),
+        })
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.error(f"寫入 Wi-Fi 指令紀錄失敗 ({android_id}): {exc}")
+
+    if not sent:
+        return False, task_id, "WebSocket 發送失敗（設備可能剛斷線）"
+    return True, task_id, "已派送"
+
+
+@router.post("/admin/wifi-profiles/{profile_id}/test")
+async def test_wifi_profile_on_device(
+    profile_id: int,
+    payload: WifiProfileTestPayload,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(verify_token),
+):
+    """[V2 Web Panel] 在單一台測試裝置試連此 Wi-Fi 設定檔（Canary Test）"""
+    _require_superuser(token_payload)
+
+    profile = db.query(WifiProfile).filter(WifiProfile.id == profile_id).first()
+    if not profile:
+        raise HTTPException(status_code=404, detail="找不到指定 Wi-Fi 設定檔")
+
+    device = db.query(Device).filter(Device.android_id == payload.android_id).first()
+    if not device:
+        raise HTTPException(status_code=404, detail="找不到指定測試設備")
+
+    if profile.security_type == "OPEN" or not profile.password_enc:
+        plain_pw = ""
+    else:
+        try:
+            plain_pw = decrypt_wifi_password(profile.password_enc)
+        except ValueError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+    ok, task_id, reason = await _dispatch_wifi_switch_to_device(
+        device=device,
+        profile=profile,
+        plain_password=plain_pw,
+        allow_same_ssid=payload.allow_same_ssid,
+        token_payload=token_payload,
+        db=db,
+        task_prefix="wifitest",
+    )
+    if not ok:
+        raise HTTPException(status_code=400, detail=reason)
+
+    profile.test_status = "testing"
+    profile.last_test_device_id = device.android_id
+    profile.last_test_task_id = task_id
+    profile.last_test_at = hkt_naive_now()
+    profile.last_test_message = f"正在設備 {device.notes or device.android_id} 測試連線中（最長約 90 秒）..."
+    db.commit()
+    db.refresh(profile)
+
+    return {
+        "status": "testing",
+        "task_id": task_id,
+        "android_id": device.android_id,
+        "profile": _serialize_wifi_profile(profile),
+    }
+
+
+@router.post("/admin/wifi-profiles/{profile_id}/deploy")
+async def deploy_wifi_profile(
+    profile_id: int,
+    payload: WifiProfileDeployPayload,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(verify_token),
+):
+    """[V2 Web Panel] 批次發佈 Wi-Fi 設定檔至指定設備、部門或全部線上設備"""
+    _require_superuser(token_payload)
+
+    profile = db.query(WifiProfile).filter(WifiProfile.id == profile_id).first()
+    if not profile:
+        raise HTTPException(status_code=404, detail="找不到指定 Wi-Fi 設定檔")
+    if not profile.is_active:
+        raise HTTPException(status_code=400, detail="此 Wi-Fi 設定檔已停用，無法發佈")
+    if profile.test_status != "passed" and not payload.force_untested:
+        raise HTTPException(
+            status_code=409,
+            detail="此設定檔尚未通過單機連線測試驗證；請先測試成功，或明確勾選強制發佈。",
+        )
+
+    if profile.security_type == "OPEN" or not profile.password_enc:
+        plain_pw = ""
+    else:
+        try:
+            plain_pw = decrypt_wifi_password(profile.password_enc)
+        except ValueError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+    target_type = (payload.target_type or "devices").strip().lower()
+    q = db.query(Device).filter(Device.is_active == True)
+    if target_type == "devices":
+        if not payload.device_ids:
+            raise HTTPException(status_code=422, detail="請至少選擇一台目標設備")
+        q = q.filter(Device.android_id.in_(list(set(payload.device_ids))))
+    elif target_type == "department":
+        if not payload.department_code:
+            raise HTTPException(status_code=422, detail="請選擇目標部門")
+        q = q.filter(Device.department_code == payload.department_code)
+    elif target_type == "all_online":
+        q = q.filter(Device.is_online == True)
+    else:
+        raise HTTPException(status_code=422, detail="不支援的 target_type")
+
+    targets = q.all()
+    sent_list = []
+    skipped_list = []
+
+    for dev in targets:
+        ok, task_id, reason = await _dispatch_wifi_switch_to_device(
+            device=dev,
+            profile=profile,
+            plain_password=plain_pw,
+            allow_same_ssid=payload.allow_same_ssid,
+            token_payload=token_payload,
+            db=db,
+            task_prefix="wifideploy",
+        )
+        entry = {
+            "android_id": dev.android_id,
+            "name": dev.notes or dev.device_model or dev.android_id,
+            "task_id": task_id,
+            "reason": reason,
+        }
+        if ok:
+            sent_list.append(entry)
+        else:
+            skipped_list.append(entry)
+
+    return {
+        "status": "success",
+        "sent_count": len(sent_list),
+        "skipped_count": len(skipped_list),
+        "sent": sent_list,
+        "skipped": skipped_list,
+    }
