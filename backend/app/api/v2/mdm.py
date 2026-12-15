@@ -1124,14 +1124,18 @@ async def device_websocket(
                 # MDM App 回傳的螢幕畫面
                 task_id = message.get("task_id")
                 image_base64 = message.get("image_base64")
-                
+
                 if image_base64:
-                    # 快取到 Redis（5秒有效期）
-                    await redis_manager.cache_screen_frame(
-                        android_id, 
-                        base64.b64decode(image_base64),
-                        ttl=5
-                    )
+                    # 有設定 Redis 時才解碼快取（異常時不阻塞串流）
+                    if redis_manager.client:
+                        try:
+                            await redis_manager.cache_screen_frame(
+                                android_id,
+                                base64.b64decode(image_base64),
+                                ttl=5,
+                            )
+                        except Exception as e:
+                            logger.debug(f"快取螢幕畫面失敗 (略過): {e}")
 
                     # 轉發給前端
                     from .screen_control import screen_stream_manager
@@ -1139,10 +1143,26 @@ async def device_websocket(
                         "type": "screen_frame",
                         "task_id": task_id,
                         "image_base64": image_base64,
-                        "timestamp": get_hkt_now().timestamp() * 1000
+                        "timestamp": message.get("timestamp") or get_hkt_now().timestamp() * 1000,
                     })
-                    
-                    logger.info(f"🖼️ [MDM WS] 轉發螢幕畫面 | 設備: {android_id} | 大小: {len(image_base64)} bytes")
+
+                    logger.debug(f"🖼️ [MDM WS] 轉發螢幕畫面 | 設備: {android_id} | 大小: {len(image_base64)} bytes")
+
+            elif message.get("type") in (
+                "screen_capture_permission_denied",
+                "screen_capture_error",
+                "screen_control_error",
+            ):
+                err_type = message.get("type")
+                default_msg = (
+                    "使用者拒絕了裝置端的螢幕錄製權限"
+                    if err_type == "screen_capture_permission_denied"
+                    else "裝置端螢幕控制發生錯誤"
+                )
+                error_msg = message.get("message") or default_msg
+                logger.warning(f"⚠️ [MDM WS] {err_type} | 設備: {android_id} | {error_msg}")
+                from .screen_control import screen_stream_manager
+                await screen_stream_manager.send_error(android_id, error_msg)
                 
             elif message.get("type") == "heartbeat":
                 await websocket.send_json({"type": "heartbeat_ack"})

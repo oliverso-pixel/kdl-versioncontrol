@@ -1,37 +1,98 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { X, Maximize2, Minimize2, RotateCcw, Camera, Type } from 'lucide-react';
+import { X, Maximize2, Minimize2, RotateCcw, Camera, Type, AlertTriangle } from 'lucide-react';
 import api from '../../services/api';
 
 const RemoteScreen = ({ device, onClose }) => {
+  const androidId = device?.android_id;
   const canvasRef = useRef(null);
   const wsRef = useRef(null);
-  const frameIntervalRef = useRef(null);
   const closingRef = useRef(false);
+  const isCapturingRef = useRef(false);
+  const waitTimerRef = useRef(null);
 
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fps, setFps] = useState(0);
   const [latency, setLatency] = useState(0);
   const [isCapturing, setIsCapturing] = useState(false);
+  const [connStatus, setConnStatus] = useState('connecting'); // 'connecting' | 'streaming' | 'disconnected'
+  const [errorBanner, setErrorBanner] = useState('');
+  const [waitHint, setWaitHint] = useState('');
   const [quality, setQuality] = useState(50);
   const [scale, setScale] = useState(2);
   const [showTextInput, setShowTextInput] = useState(false);
   const [textInputValue, setTextInputValue] = useState('');
 
+  const qualityRef = useRef(50);
+  const scaleRef = useRef(2);
   const lastFrameTimeRef = useRef(Date.now());
   const frameCountRef = useRef(0);
 
-  useEffect(() => {
-    if (!device) return;
-    closingRef.current = false;
+  const startWaitingHintTimer = () => {
+    if (waitTimerRef.current) clearTimeout(waitTimerRef.current);
+    setWaitHint('');
+    waitTimerRef.current = setTimeout(() => {
+      if (!isCapturingRef.current && !closingRef.current) {
+        setWaitHint('等待畫面超時（10 秒內未收到影格），請確認平板已開啟螢幕並點擊「允許」螢幕錄製權限，或點擊「重新連線」。');
+      }
+    }, 10000);
+  };
 
-    // 建立 WebSocket 連線
-    const wsUrl = api.getScreenStreamWSUrl(device.android_id, device.device_api_key);
+  const clearWaitingHintTimer = () => {
+    if (waitTimerRef.current) {
+      clearTimeout(waitTimerRef.current);
+      waitTimerRef.current = null;
+    }
+    setWaitHint('');
+  };
+
+  const startScreenCapture = async (q = qualityRef.current, s = scaleRef.current) => {
+    if (!androidId) return;
+    try {
+      setErrorBanner('');
+      const resp = await api.startScreenCapture(androidId, q, s);
+      console.log('🎬 螢幕截取啟動回應:', resp?.status);
+      if (!isCapturingRef.current) {
+        startWaitingHintTimer();
+      }
+    } catch (err) {
+      console.error('啟動螢幕截取失敗:', err);
+      const msg = err?.response?.data?.detail || err?.message || '未知錯誤';
+      setErrorBanner(`無法啟動螢幕控制: ${msg}`);
+    }
+  };
+
+  const stopScreenCapture = async () => {
+    if (!androidId) return;
+    clearWaitingHintTimer();
+    try {
+      await api.stopScreenCapture(androidId);
+    } catch (err) {
+      console.warn('停止截取指令發送失敗（可能已離線）:', err);
+    }
+    isCapturingRef.current = false;
+    setIsCapturing(false);
+  };
+
+  const connectWebSocket = () => {
+    if (!androidId) return;
+    if (wsRef.current) {
+      try { wsRef.current.close(); } catch (_) {}
+      wsRef.current = null;
+    }
+
+    setConnStatus('connecting');
+    setErrorBanner('');
+    const wsUrl = api.getScreenStreamWSUrl(androidId);
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
 
     ws.onopen = () => {
       console.log('📡 WebSocket 已連線，開始螢幕截取...');
-      startScreenCapture();
+      setConnStatus('streaming');
+      startScreenCapture(qualityRef.current, scaleRef.current);
+      try {
+        ws.send(JSON.stringify({ type: 'request_frame' }));
+      } catch (_) {}
     };
 
     ws.onmessage = (event) => {
@@ -41,8 +102,14 @@ const RemoteScreen = ({ device, onClose }) => {
         if (data.type === 'screen_frame' && data.image_base64) {
           renderFrame(data.image_base64);
           updateStats(data.timestamp || Date.now());
-          // 首張畫面到達即視為 capturing（用於覆蓋 loading spinner）
-          if (!isCapturing) setIsCapturing(true);
+          clearWaitingHintTimer();
+          setErrorBanner('');
+          if (!isCapturingRef.current) {
+            isCapturingRef.current = true;
+            setIsCapturing(true);
+          }
+        } else if (data.type === 'error') {
+          setErrorBanner(data.message || '裝置端螢幕控制發生錯誤');
         }
       } catch (e) {
         console.error('解析 WebSocket 訊息失敗:', e);
@@ -51,60 +118,47 @@ const RemoteScreen = ({ device, onClose }) => {
 
     ws.onerror = (error) => {
       console.error('❌ WebSocket 錯誤:', error);
+      setErrorBanner('螢幕串流 WebSocket 連線發生錯誤，請嘗試重新連線。');
     };
 
-    // 注意：不在 ws.onclose 觸發 stopScreenCapture
-    // 讓後端保持 device 端 Service 常駐，避免下次重連需重新授權螢幕錄製
-    ws.onclose = () => {
-      console.log('🔌 WebSocket 已斷線');
+    ws.onclose = (event) => {
+      console.log('🔌 WebSocket 已斷線', event?.code);
+      if (!closingRef.current) {
+        setConnStatus('disconnected');
+        if (event?.code === 1008) {
+          setErrorBanner('登入憑證無效或已過期，請重新整理頁面或重新登入。');
+        } else {
+          setErrorBanner('螢幕串流連線已中斷，請點擊「重新連線」。');
+        }
+      }
     };
+  };
+
+  useEffect(() => {
+    if (!androidId) return;
+    closingRef.current = false;
+    isCapturingRef.current = false;
+    setIsCapturing(false);
+    setFps(0);
+    setLatency(0);
+
+    connectWebSocket();
+
+    const handleFullscreenChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
 
     return () => {
       closingRef.current = true;
-      // 使用者關閉視窗才明確停止 device 端 capture
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      clearWaitingHintTimer();
       stopScreenCapture();
-      try { ws.close(); } catch (_) {}
+      try { wsRef.current?.close(); } catch (_) {}
       wsRef.current = null;
-      if (frameIntervalRef.current) {
-        clearInterval(frameIntervalRef.current);
-        frameIntervalRef.current = null;
-      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [device]);
-
-  const startScreenCapture = async () => {
-    try {
-      const resp = await api.startScreenCapture(device.android_id, quality, scale);
-      // status: "started" (首次) 或 "reused" (複用現有 session)
-      console.log('🎬 螢幕截取啟動回應:', resp?.status);
-      // 首張 frame 到達時 ws.onmessage 會設 isCapturing=true
-      // 若是複用現有 session，畫面應立即進來
-    } catch (err) {
-      console.error('啟動螢幕截取失敗:', err);
-      const msg = err?.response?.data?.detail || err?.message || '未知錯誤';
-      alert(`❌ 無法啟動螢幕控制: ${msg}`);
-    }
-  };
-
-  const stopScreenCapture = async () => {
-    try {
-      if (frameIntervalRef.current) {
-        clearInterval(frameIntervalRef.current);
-        frameIntervalRef.current = null;
-      }
-      
-      try {
-        await api.stopScreenCapture(device.android_id);
-      } catch (err) {
-        console.warn('停止截取指令發送失敗（可能已離線）:', err);
-      }
-      
-      setIsCapturing(false);
-    } catch (err) {
-      console.error('停止截取失敗:', err);
-    }
-  };
+  }, [androidId]);
 
   const renderFrame = (base64Image) => {
     const canvas = canvasRef.current;
@@ -112,25 +166,22 @@ const RemoteScreen = ({ device, onClose }) => {
 
     const ctx = canvas.getContext('2d');
     const img = new Image();
-    
+
     img.onload = () => {
-      canvas.width = img.width;
-      canvas.height = img.height;
+      if (canvas.width !== img.width) canvas.width = img.width;
+      if (canvas.height !== img.height) canvas.height = img.height;
       ctx.drawImage(img, 0, 0);
-      
-      // 計算 FPS
       frameCountRef.current += 1;
     };
-    
+
     img.src = `data:image/jpeg;base64,${base64Image}`;
   };
 
   const updateStats = (timestamp) => {
     const now = Date.now();
-    const delay = now - timestamp;
+    const delay = Math.max(0, Math.round(now - timestamp));
     setLatency(delay);
-    
-    // 每秒更新一次 FPS
+
     const elapsed = now - lastFrameTimeRef.current;
     if (elapsed >= 1000) {
       setFps(frameCountRef.current);
@@ -141,17 +192,18 @@ const RemoteScreen = ({ device, onClose }) => {
 
   // ===== 手勢追蹤 =====
   // 分辨 tap / long-press / swipe / drag，並轉成 canvas 座標送到 backend
-  const gestureRef = useRef(null);           // { startX, startY, startTs, points, longPressTimer, isLongPress }
-  const LONG_PRESS_MS = 500;                  // 按住到此門檻視為 long-press
-  const MOVE_THRESHOLD_PX = 8;                // 位移小於此值仍算 tap
-  const DRAG_SAMPLE_INTERVAL_MS = 30;         // 拖動採樣間隔（30ms 約 33Hz）
+  const gestureRef = useRef(null);
+  const LONG_PRESS_MS = 500;
+  const MOVE_THRESHOLD_PX = 8;
+  const DRAG_SAMPLE_INTERVAL_MS = 30;
 
   const canvasCoords = (e) => {
     const canvas = canvasRef.current;
+    if (!canvas || canvas.width === 0 || canvas.height === 0) return null;
     const rect = canvas.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return null;
     const scaleX = canvas.width / rect.width;
     const scaleY = canvas.height / rect.height;
-    // touch 事件用 changedTouches[0]，mouse 用 e 本身
     const src = e.touches?.[0] || e.changedTouches?.[0] || e;
     return {
       x: Math.max(0, Math.floor((src.clientX - rect.left) * scaleX)),
@@ -160,21 +212,36 @@ const RemoteScreen = ({ device, onClose }) => {
   };
 
   const sendGestureStroke = async (points, durationMs) => {
+    const strokes = [
+      { points, duration_ms: Math.max(1, Math.round(durationMs)), start_ms: 0 },
+    ];
+
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(JSON.stringify({ type: 'gesture', strokes }));
+        return;
+      } catch (err) {
+        console.warn('透過 WS 發送手勢失敗，改用 HTTP 後備:', err);
+      }
+    }
+
     try {
-      await api.sendGesture(device.android_id, [
-        { points, duration_ms: Math.max(1, Math.round(durationMs)), start_ms: 0 },
-      ]);
+      await api.sendGesture(androidId, strokes);
     } catch (err) {
       console.error('發送手勢失敗:', err);
+      const msg = err?.response?.data?.detail || err?.message || '發送手勢失敗';
+      setErrorBanner(msg);
     }
   };
 
   const handlePointerStart = (e) => {
     e.preventDefault();
-    const { x, y } = canvasCoords(e);
+    const pt = canvasCoords(e);
+    if (!pt) return;
+    const { x, y } = pt;
     const now = performance.now();
 
-    // 先開一個 long-press 定時器；若在時間內沒明顯位移就 fire long-press 並鎖定
     const longPressTimer = setTimeout(() => {
       const g = gestureRef.current;
       if (!g || g.fired) return;
@@ -182,14 +249,14 @@ const RemoteScreen = ({ device, onClose }) => {
       const dy = g.lastY - g.startY;
       if (Math.hypot(dx, dy) < MOVE_THRESHOLD_PX) {
         g.isLongPress = true;
-        // 不立即發送 — 使用者仍可能繼續拖動變成 drag-after-long-press
-        // 待 pointerEnd 時決定
       }
     }, LONG_PRESS_MS);
 
     gestureRef.current = {
-      startX: x, startY: y,
-      lastX: x, lastY: y,
+      startX: x,
+      startY: y,
+      lastX: x,
+      lastY: y,
       startTs: now,
       points: [{ x, y, t: now }],
       longPressTimer,
@@ -201,11 +268,12 @@ const RemoteScreen = ({ device, onClose }) => {
   const handlePointerMove = (e) => {
     const g = gestureRef.current;
     if (!g) return;
-    const { x, y } = canvasCoords(e);
+    const pt = canvasCoords(e);
+    if (!pt) return;
+    const { x, y } = pt;
     const now = performance.now();
     g.lastX = x;
     g.lastY = y;
-    // 採樣：跟上一點時間差需 >= interval 才記錄，避免軌跡過密
     const last = g.points[g.points.length - 1];
     if (now - last.t >= DRAG_SAMPLE_INTERVAL_MS) {
       g.points.push({ x, y, t: now });
@@ -219,14 +287,14 @@ const RemoteScreen = ({ device, onClose }) => {
     clearTimeout(g.longPressTimer);
     gestureRef.current = null;
 
-    const { x, y } = canvasCoords(e);
+    const pt = canvasCoords(e) || { x: g.lastX, y: g.lastY };
+    const { x, y } = pt;
     const endTs = performance.now();
     const totalDurationMs = endTs - g.startTs;
     const dx = x - g.startX;
     const dy = y - g.startY;
     const totalDistance = Math.hypot(dx, dy);
 
-    // 補一點終點（避免採樣間隔錯過最後位置）
     const points = g.points.slice();
     const lastPt = points[points.length - 1];
     if (lastPt.x !== x || lastPt.y !== y) {
@@ -234,25 +302,20 @@ const RemoteScreen = ({ device, onClose }) => {
     }
 
     if (totalDistance < MOVE_THRESHOLD_PX) {
-      // 未明顯移動 → tap 或 long-press
       if (g.isLongPress || totalDurationMs >= LONG_PRESS_MS) {
-        // long-press：單點 stroke + 完整按住時長
         await sendGestureStroke(
           [{ x: g.startX, y: g.startY }],
           Math.max(LONG_PRESS_MS, totalDurationMs),
         );
       } else {
-        // tap：單點 + 短時長
         await sendGestureStroke(
           [{ x: g.startX, y: g.startY }],
           Math.min(80, Math.max(30, totalDurationMs)),
         );
       }
     } else {
-      // 有明顯位移 → swipe 或 drag
-      // 為節省頻寬：若採樣點太多，抽稀至 <= 20 點（保留起點與終點）
       const simplified = points.length <= 20
-        ? points.map(p => ({ x: p.x, y: p.y }))
+        ? points.map((p) => ({ x: p.x, y: p.y }))
         : simplifyPoints(points, 20);
       await sendGestureStroke(simplified, totalDurationMs);
     }
@@ -264,9 +327,8 @@ const RemoteScreen = ({ device, onClose }) => {
     gestureRef.current = null;
   };
 
-  // 等距抽稀，保留起點/終點
   const simplifyPoints = (pts, targetCount) => {
-    if (pts.length <= targetCount) return pts.map(p => ({ x: p.x, y: p.y }));
+    if (pts.length <= targetCount) return pts.map((p) => ({ x: p.x, y: p.y }));
     const out = [];
     const step = (pts.length - 1) / (targetCount - 1);
     for (let i = 0; i < targetCount; i++) {
@@ -278,85 +340,131 @@ const RemoteScreen = ({ device, onClose }) => {
   };
 
   const handleKeyPress = async (keycode) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(JSON.stringify({ type: 'key', keycode }));
+        return;
+      } catch (_) {}
+    }
     try {
-      await api.sendKeyEvent(device.android_id, keycode);
+      await api.sendKeyEvent(androidId, keycode);
     } catch (err) {
       console.error('發送按鍵事件失敗:', err);
+      setErrorBanner('發送按鍵事件失敗');
     }
   };
 
   const handleTextSubmit = async () => {
     if (!textInputValue.trim()) return;
-    
+    const text = textInputValue;
+
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(JSON.stringify({ type: 'input_text', text }));
+        setTextInputValue('');
+        setShowTextInput(false);
+        return;
+      } catch (_) {}
+    }
+
     try {
-      await api.sendTextInput(device.android_id, textInputValue);
+      await api.sendTextInput(androidId, text);
       setTextInputValue('');
       setShowTextInput(false);
-      alert('✅ 文字已送出');
     } catch (err) {
-      alert('❌ 發送文字失敗');
+      setErrorBanner('發送文字失敗');
     }
   };
 
-  const handleScreenshot = async () => {
+  const handleScreenshot = () => {
+    const canvas = canvasRef.current;
+    if (!canvas || !isCapturingRef.current || canvas.width === 0 || canvas.height === 0) {
+      setErrorBanner('尚未收到畫面，請等待串流顯示後再截圖。');
+      return;
+    }
     try {
-      const result = await api.captureScreenshot(device.android_id);
-      if (result.image_base64) {
-        // 下載截圖
-        const link = document.createElement('a');
-        link.href = `data:image/jpeg;base64,${result.image_base64}`;
-        link.download = `screenshot_${device.android_id}_${Date.now()}.jpg`;
-        link.click();
-        alert('✅ 截圖已儲存');
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+      const link = document.createElement('a');
+      link.href = dataUrl;
+      link.download = `screenshot_${androidId}_${Date.now()}.jpg`;
+      link.click();
+    } catch (err) {
+      console.error('截圖匯出失敗:', err);
+      setErrorBanner('截圖匯出失敗');
+    }
+  };
+
+  const toggleFullscreen = async () => {
+    const container = document.getElementById('remote-screen-container');
+    if (!container) return;
+    try {
+      if (!document.fullscreenElement) {
+        await container.requestFullscreen();
+      } else {
+        await document.exitFullscreen();
       }
     } catch (err) {
-      alert('❌ 截圖失敗');
-    }
-  };
-
-  const toggleFullscreen = () => {
-    const container = document.getElementById('remote-screen-container');
-    
-    if (!document.fullscreenElement) {
-      container.requestFullscreen();
-      setIsFullscreen(true);
-    } else {
-      document.exitFullscreen();
-      setIsFullscreen(false);
+      console.warn('切換全螢幕失敗:', err);
     }
   };
 
   const handleQualityChange = async (newQuality) => {
     setQuality(newQuality);
-    // 重新啟動截取以套用新設定
-    await stopScreenCapture();
-    await startScreenCapture();
+    qualityRef.current = newQuality;
+    await startScreenCapture(newQuality, scaleRef.current);
   };
 
   const handleScaleChange = async (newScale) => {
     setScale(newScale);
-    await stopScreenCapture();
-    await startScreenCapture();
+    scaleRef.current = newScale;
+    await startScreenCapture(qualityRef.current, newScale);
   };
 
+  const handleReconnect = async () => {
+    setErrorBanner('');
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      connectWebSocket();
+      return;
+    }
+    await stopScreenCapture();
+    await startScreenCapture(qualityRef.current, scaleRef.current);
+    try {
+      ws.send(JSON.stringify({ type: 'request_frame' }));
+    } catch (_) {}
+  };
+
+  const statusBadge = {
+    connecting: { label: '連線中', cls: 'bg-amber-400/20 text-amber-100 border-amber-300/40' },
+    streaming: { label: isCapturing ? '串流中' : '等待畫面', cls: 'bg-emerald-400/20 text-emerald-100 border-emerald-300/40' },
+    disconnected: { label: '已斷線', cls: 'bg-red-400/20 text-red-100 border-red-300/40' },
+  }[connStatus];
+
   return (
-    <div 
+    <div
       id="remote-screen-container"
       className="fixed inset-0 z-50 bg-black bg-opacity-95 flex items-center justify-center p-4"
     >
       <div className="bg-gray-900 rounded-xl shadow-2xl w-full max-w-6xl flex flex-col max-h-[95vh]">
-        
+
         {/* 標題列 */}
         <div className="bg-gradient-to-r from-purple-600 to-indigo-600 px-6 py-4 flex justify-between items-center text-white rounded-t-xl">
           <div>
-            <h3 className="text-xl font-bold flex items-center">
-              📱 螢幕遠端控制
-            </h3>
+            <div className="flex items-center gap-2.5">
+              <h3 className="text-xl font-bold flex items-center">
+                📱 螢幕遠端控制
+              </h3>
+              <span className={`text-xs px-2 py-0.5 rounded-full border ${statusBadge.cls}`}>
+                {statusBadge.label}
+              </span>
+            </div>
             <p className="text-purple-200 text-sm">
-              {device.device_model} ({device.android_id})
+              {device.device_model} ({androidId})
             </p>
           </div>
-          
+
           <div className="flex items-center gap-4">
             <div className="text-right text-sm">
               <div className="text-purple-200">
@@ -366,24 +474,24 @@ const RemoteScreen = ({ device, onClose }) => {
                 延遲: <span className="font-mono font-bold text-white">{latency}ms</span>
               </div>
             </div>
-            
-            <button 
+
+            <button
               onClick={handleScreenshot}
               className="p-2 hover:bg-white/20 rounded transition"
               title="截圖並下載"
             >
               <Camera size={20} />
             </button>
-            
-            <button 
+
+            <button
               onClick={toggleFullscreen}
               className="p-2 hover:bg-white/20 rounded transition"
-              title={isFullscreen ? "退出全螢幕" : "全螢幕顯示"}
+              title={isFullscreen ? '退出全螢幕' : '全螢幕顯示'}
             >
               {isFullscreen ? <Minimize2 size={20} /> : <Maximize2 size={20} />}
             </button>
-            
-            <button 
+
+            <button
               onClick={onClose}
               className="p-2 hover:bg-white/20 rounded transition"
               title="關閉"
@@ -393,27 +501,46 @@ const RemoteScreen = ({ device, onClose }) => {
           </div>
         </div>
 
-        {/* 畫面顯示區 */}
-        <div className="flex-1 overflow-auto bg-gray-800 p-4 flex items-center justify-center">
-          {isCapturing ? (
-            <canvas
-              ref={canvasRef}
-              onMouseDown={handlePointerStart}
-              onMouseMove={handlePointerMove}
-              onMouseUp={handlePointerEnd}
-              onMouseLeave={handlePointerCancel}
-              onTouchStart={handlePointerStart}
-              onTouchMove={handlePointerMove}
-              onTouchEnd={handlePointerEnd}
-              onTouchCancel={handlePointerCancel}
-              className="max-w-full max-h-full border-2 border-purple-500 rounded shadow-2xl cursor-crosshair select-none touch-none"
-              style={{ imageRendering: 'crisp-edges' }}
-            />
-          ) : (
+        {/* 錯誤 / 狀態提示條 */}
+        {(errorBanner || waitHint) && (
+          <div className="bg-amber-950/90 border-b border-amber-700/60 px-6 py-2.5 flex items-center justify-between gap-3 text-amber-100 text-sm">
+            <div className="flex items-center gap-2">
+              <AlertTriangle size={16} className="text-amber-400 shrink-0" />
+              <span>{errorBanner || waitHint}</span>
+            </div>
+            {errorBanner && (
+              <button
+                onClick={() => setErrorBanner('')}
+                className="text-amber-300 hover:text-white text-xs underline shrink-0"
+              >
+                關閉提示
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* 畫面顯示區：始終掛載 canvas 確保首幀立即繪製 */}
+        <div className="relative flex-1 overflow-auto bg-gray-800 p-4 flex items-center justify-center min-h-[360px]">
+          <canvas
+            ref={canvasRef}
+            onMouseDown={handlePointerStart}
+            onMouseMove={handlePointerMove}
+            onMouseUp={handlePointerEnd}
+            onMouseLeave={handlePointerCancel}
+            onTouchStart={handlePointerStart}
+            onTouchMove={handlePointerMove}
+            onTouchEnd={handlePointerEnd}
+            onTouchCancel={handlePointerCancel}
+            className={`max-w-full max-h-full border-2 border-purple-500 rounded shadow-2xl cursor-crosshair select-none touch-none ${
+              isCapturing ? 'block' : 'hidden'
+            }`}
+            style={{ imageRendering: 'crisp-edges' }}
+          />
+          {!isCapturing && (
             <div className="text-center text-gray-400">
               <RotateCcw className="w-16 h-16 mx-auto mb-4 animate-spin" />
               <p>正在啟動螢幕截取...</p>
-              <p className="text-sm mt-2">請確認裝置已授予螢幕錄製權限</p>
+              <p className="text-sm mt-2">請確認裝置螢幕已亮起並授予螢幕錄製權限</p>
             </div>
           )}
         </div>
@@ -421,31 +548,31 @@ const RemoteScreen = ({ device, onClose }) => {
         {/* 控制列 */}
         <div className="bg-gray-900 px-6 py-4 border-t border-gray-700 rounded-b-xl">
           <div className="flex flex-wrap items-center justify-between gap-4">
-            
+
             {/* 虛擬按鍵 */}
             <div className="flex gap-2 flex-wrap">
-              <button 
-                onClick={() => handleKeyPress(3)} 
+              <button
+                onClick={() => handleKeyPress(3)}
                 className="bg-gray-700 hover:bg-gray-600 text-white px-4 py-2 rounded text-sm transition"
                 title="HOME 鍵"
               >
                 🏠 Home
               </button>
-              <button 
-                onClick={() => handleKeyPress(4)} 
+              <button
+                onClick={() => handleKeyPress(4)}
                 className="bg-gray-700 hover:bg-gray-600 text-white px-4 py-2 rounded text-sm transition"
                 title="BACK 鍵"
               >
                 ◀️ Back
               </button>
-              <button 
-                onClick={() => handleKeyPress(187)} 
+              <button
+                onClick={() => handleKeyPress(187)}
                 className="bg-gray-700 hover:bg-gray-600 text-white px-4 py-2 rounded text-sm transition"
                 title="最近使用的應用程式"
               >
                 📋 Recent
               </button>
-              <button 
+              <button
                 onClick={() => setShowTextInput(!showTextInput)}
                 className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded text-sm transition flex items-center gap-1"
                 title="輸入文字"
@@ -458,8 +585,8 @@ const RemoteScreen = ({ device, onClose }) => {
             <div className="flex items-center gap-4 text-sm text-gray-300">
               <label className="flex items-center gap-2">
                 品質:
-                <select 
-                  value={quality} 
+                <select
+                  value={quality}
                   onChange={(e) => handleQualityChange(Number(e.target.value))}
                   className="bg-gray-700 border-gray-600 rounded px-2 py-1 text-white"
                 >
@@ -472,8 +599,8 @@ const RemoteScreen = ({ device, onClose }) => {
 
               <label className="flex items-center gap-2">
                 解析度:
-                <select 
-                  value={scale} 
+                <select
+                  value={scale}
                   onChange={(e) => handleScaleChange(Number(e.target.value))}
                   className="bg-gray-700 border-gray-600 rounded px-2 py-1 text-white"
                 >
@@ -486,11 +613,8 @@ const RemoteScreen = ({ device, onClose }) => {
             </div>
 
             {/* 重新連線按鈕 */}
-            <button 
-              onClick={async () => {
-                await stopScreenCapture();
-                await startScreenCapture();
-              }}
+            <button
+              onClick={handleReconnect}
               className="bg-purple-600 hover:bg-purple-700 text-white px-4 py-2 rounded text-sm transition flex items-center gap-2"
             >
               <RotateCcw size={16} /> 重新連線
@@ -504,7 +628,9 @@ const RemoteScreen = ({ device, onClose }) => {
                 type="text"
                 value={textInputValue}
                 onChange={(e) => setTextInputValue(e.target.value)}
-                onKeyPress={(e) => e.key === 'Enter' && handleTextSubmit()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleTextSubmit();
+                }}
                 placeholder="輸入文字後按 Enter..."
                 className="flex-1 bg-gray-700 border border-gray-600 rounded px-3 py-2 text-white text-sm focus:outline-none focus:border-purple-500"
                 autoFocus

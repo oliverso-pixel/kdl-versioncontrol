@@ -499,18 +499,15 @@ class ApiService {
   // ==================== 螢幕遠端控制 API ====================
   
   /**
-   * 啟動螢幕截取（開始推送畫面）
+   * 啟動或更新螢幕截取（開始推送畫面）
    * @param {string} androidId - 設備的 Android ID
    * @param {number} quality - JPEG 壓縮品質 (1-100)
-   * @param {number} scale - 縮放倍數 (1=原尺寸, 2=50%, 3=33%)
+   * @param {number} scale - 縮放倍數 (1=原尺寸, 2=50%, 3=33%, 4=25%)
    */
   async startScreenCapture(androidId, quality = 50, scale = 2) {
-    return this.sendDeviceCommandV2(androidId, {
-      action: 'DC_screen_capture',
-      target_app: 'com.kowloondairy.mdmapp',
-      task_id: `screen_${Date.now()}`,
-      quality: quality,
-      scale: scale
+    return this.request(`/api/v2/admin/devices/${encodeURIComponent(androidId)}/screen/start`, {
+      method: 'POST',
+      body: JSON.stringify({ quality, scale }),
     });
   }
 
@@ -519,10 +516,20 @@ class ApiService {
    * @param {string} androidId - 設備的 Android ID
    */
   async stopScreenCapture(androidId) {
-    return this.sendDeviceCommandV2(androidId, {
-      action: 'DC_stop_capture',
-      target_app: 'com.kowloondairy.mdmapp',
-      task_id: `stop_${Date.now()}`
+    return this.request(`/api/v2/admin/devices/${encodeURIComponent(androidId)}/screen/stop`, {
+      method: 'POST',
+    });
+  }
+
+  /**
+   * 發送統一手勢（tap / long-press / swipe / drag / multi-touch）
+   * @param {string} androidId - 設備的 Android ID
+   * @param {Array} strokes - 手勢筆劃陣列
+   */
+  async sendGesture(androidId, strokes) {
+    return this.request(`/api/v2/admin/devices/${encodeURIComponent(androidId)}/screen/gesture`, {
+      method: 'POST',
+      body: JSON.stringify({ strokes }),
     });
   }
 
@@ -534,13 +541,9 @@ class ApiService {
    * @param {string} action - 'tap' | 'down' | 'move' | 'up' (預設: tap)
    */
   async sendTouchEvent(androidId, x, y, action = 'tap') {
-    return this.sendDeviceCommandV2(androidId, {
-      action: 'DC_touch_event',
-      target_app: 'com.kowloondairy.mdmapp',
-      task_id: `touch_${Date.now()}`,
-      x: x,
-      y: y,
-      touch_action: action
+    return this.request(`/api/v2/admin/devices/${encodeURIComponent(androidId)}/screen/touch`, {
+      method: 'POST',
+      body: JSON.stringify({ x, y, action }),
     });
   }
 
@@ -550,11 +553,9 @@ class ApiService {
    * @param {number} keycode - Android Keycode (3=HOME, 4=BACK, 187=RECENT)
    */
   async sendKeyEvent(androidId, keycode) {
-    return this.sendDeviceCommandV2(androidId, {
-      action: 'DC_key_event',
-      target_app: 'com.kowloondairy.mdmapp',
-      task_id: `key_${Date.now()}`,
-      keycode: keycode
+    return this.request(`/api/v2/admin/devices/${encodeURIComponent(androidId)}/screen/key`, {
+      method: 'POST',
+      body: JSON.stringify({ keycode }),
     });
   }
 
@@ -564,11 +565,9 @@ class ApiService {
    * @param {string} text - 要輸入的文字
    */
   async sendTextInput(androidId, text) {
-    return this.sendDeviceCommandV2(androidId, {
-      action: 'DC_input_text',
-      target_app: 'com.kowloondairy.mdmapp',
-      task_id: `input_${Date.now()}`,
-      text: text
+    return this.request(`/api/v2/admin/devices/${encodeURIComponent(androidId)}/screen/input`, {
+      method: 'POST',
+      body: JSON.stringify({ text }),
     });
   }
 
@@ -582,15 +581,15 @@ class ApiService {
    * @param {number} duration - 持續時間（毫秒，預設 300ms）
    */
   async sendSwipeGesture(androidId, startX, startY, endX, endY, duration = 300) {
-    return this.sendDeviceCommandV2(androidId, {
-      action: 'DC_swipe',
-      target_app: 'com.kowloondairy.mdmapp',
-      task_id: `swipe_${Date.now()}`,
-      start_x: startX,
-      start_y: startY,
-      end_x: endX,
-      end_y: endY,
-      duration: duration
+    return this.request(`/api/v2/admin/devices/${encodeURIComponent(androidId)}/screen/swipe`, {
+      method: 'POST',
+      body: JSON.stringify({
+        start_x: startX,
+        start_y: startY,
+        end_x: endX,
+        end_y: endY,
+        duration,
+      }),
     });
   }
 
@@ -624,11 +623,11 @@ class ApiService {
   /**
    * 取得螢幕即時串流的 WebSocket URL
    * @param {string} androidId - 設備的 Android ID
-   * @param {string} deviceApiKey - 設備的 API Key（用於 WS 認證）
    * @returns {string} WebSocket URL
    */
   getScreenStreamWSUrl(androidId) {
-    return `${WS_BASE}/api/v2/ws/screen/live/${androidId}?token=${this.token}`;
+    const token = this.token || localStorage.getItem('token') || '';
+    return `${WS_BASE}/api/v2/ws/screen/live/${encodeURIComponent(androidId)}?token=${encodeURIComponent(token)}`;
   }
   async forgotPassword(email) {
     return this.request('/api/v2/auth/forgotPassword', {
