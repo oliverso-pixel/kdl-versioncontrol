@@ -480,6 +480,10 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
     }
   };
 
+  const liveDevice = allDevices.find(d => d.android_id === selectedDevice?.android_id);
+  // Current Wi-Fi 取自每 10 秒刷新的清單
+  const currentWifi = liveDevice?.current_wifi || null;
+
   const openSwitchWifiModal = async () => {
     setAllowSameSsid(false);
     setWifiName('');
@@ -849,7 +853,6 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
     return modelA.localeCompare(modelB, 'zh-Hant');
   });
 
-  const liveDevice = allDevices.find(d => d.android_id === selectedDevice?.android_id);
   const isOnline = Boolean(liveDevice ? liveDevice.is_online : selectedDevice?.is_online);
   const btnDisabledClass = !isOnline ? "opacity-50 cursor-not-allowed filter grayscale" : "hover:-translate-y-0.5 shadow-sm";
 
@@ -861,8 +864,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
     !isOnline ? '設備離線中' :
     !resetReady ? '尚未就緒：請確認裝置已為 Device Owner，且無密碼時請點「立即同步」，已有密碼時需解鎖一次' : '';
 
-  // Current Wi-Fi 與「可否加密送出」同樣取自每 10 秒刷新的清單
-  const currentWifi = liveDevice?.current_wifi || null;
+  // 「可否加密送出」同樣取自每 10 秒刷新的清單
   const canSeal = !!liveDevice?.can_seal;
   const canSwitchWifi = isOnline && canSeal && isSuperuser;
   const switchWifiBlockedReason =
