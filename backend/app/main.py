@@ -110,6 +110,41 @@ try:
         if not conn.execute(text("SHOW COLUMNS FROM mdm_notification_deliveries LIKE 'acknowledged_at'")).first():
             conn.execute(text("ALTER TABLE mdm_notification_deliveries ADD COLUMN acknowledged_at DATETIME NULL"))
             conn.commit()
+
+        # 工廠室內 Wi-Fi 定位欄位：devices + device_location_history
+        for col_name, col_def in (
+            ("wifi_bssid", "VARCHAR(32) NULL"),
+            ("wifi_rssi", "INT NULL"),
+            ("wifi_frequency", "INT NULL"),
+            ("indoor_building", "VARCHAR(100) NULL"),
+            ("indoor_floor", "VARCHAR(30) NULL"),
+            ("indoor_zone", "VARCHAR(100) NULL"),
+            ("indoor_elevation_m", "DECIMAL(8,2) NULL"),
+            ("indoor_x", "DECIMAL(10,3) NULL"),
+            ("indoor_y", "DECIMAL(10,3) NULL"),
+            ("indoor_updated_at", "DATETIME NULL"),
+        ):
+            if not conn.execute(text(f"SHOW COLUMNS FROM devices LIKE '{col_name}'")).first():
+                conn.execute(text(f"ALTER TABLE devices ADD COLUMN {col_name} {col_def}"))
+                conn.commit()
+                logger.info(f"✅ Added column devices.{col_name}")
+
+        for col_name, col_def in (
+            ("wifi_bssid", "VARCHAR(32) NULL"),
+            ("wifi_rssi", "INT NULL"),
+            ("wifi_frequency", "INT NULL"),
+            ("wifi_scan_json", "TEXT NULL"),
+            ("indoor_building", "VARCHAR(100) NULL"),
+            ("indoor_floor", "VARCHAR(30) NULL"),
+            ("indoor_zone", "VARCHAR(100) NULL"),
+            ("indoor_elevation_m", "DECIMAL(8,2) NULL"),
+            ("indoor_x", "DECIMAL(10,3) NULL"),
+            ("indoor_y", "DECIMAL(10,3) NULL"),
+        ):
+            if not conn.execute(text(f"SHOW COLUMNS FROM device_location_history LIKE '{col_name}'")).first():
+                conn.execute(text(f"ALTER TABLE device_location_history ADD COLUMN {col_name} {col_def}"))
+                conn.commit()
+                logger.info(f"✅ Added column device_location_history.{col_name}")
 except Exception as e:
     logger.warning(f"⚠️ Could not auto-ensure schema migrations: {e}")
 

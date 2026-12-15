@@ -1,6 +1,6 @@
 // frontend/src/components/Devices/DeviceMonitoring.jsx
 import React, { useState, useEffect, useRef } from 'react';
-import { Search, Smartphone, Battery, MapPin, Key, Cpu, RotateCcw, RefreshCw, DownloadCloud, Settings as SettingsIcon, History, Volume2, VolumeX, Edit, ShieldOff, Shield, Trash2, Power, Navigation, Clock, Lock, Wifi, Database, Building2, TrendingUp, User } from 'lucide-react';
+import { Search, Smartphone, Battery, MapPin, Key, Cpu, RotateCcw, RefreshCw, DownloadCloud, Settings as SettingsIcon, History, Volume2, VolumeX, Edit, ShieldOff, Shield, Trash2, Power, Navigation, Clock, Lock, Wifi, Database, Building2, TrendingUp, User, Layers, Tag } from 'lucide-react';
 import api from '../../services/api';
 import DatePicker from "react-datepicker";
 import "react-datepicker/dist/react-datepicker.css";
@@ -8,6 +8,7 @@ import L from "leaflet";
 import LocationMap from "./LocationMap";
 import RemoteScreen from './RemoteScreen';
 import BatteryTrendChart from './BatteryTrendChart';
+import { DeviceIndoorTab, WifiApAnchorModal } from './IndoorPositioningPanel';
 
 // 定位來源 (Android 回報 fused / gps / network / passive)
 const LOCATION_SOURCE_LABELS = {
@@ -50,8 +51,11 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
   const [filterOnline, setFilterOnline] = useState(initialSearch ? 'all' : 'online'); // 'all', 'online', 'offline'
   const [filterActive, setFilterActive] = useState(initialSearch ? 'all' : 'active'); // 'all', 'active', 'inactive'
   const [filterDepartment, setFilterDepartment] = useState('all'); // 'all', 'unassigned', or dept_code
+  const [filterBrand, setFilterBrand] = useState('all'); // 'all', 'unknown', or normalized device_brand
   const [departments, setDepartments] = useState([]);
   const [assignableUsers, setAssignableUsers] = useState([]);
+  const [showApAnchorModal, setShowApAnchorModal] = useState(false);
+  const [apAnchorDraft, setApAnchorDraft] = useState(null);
   
   const [storeApps, setStoreApps] = useState([]);
   const [selectedInstallApp, setSelectedInstallApp] = useState("");
@@ -133,6 +137,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
       setFilterOnline('all');
       setFilterActive('all');
       setFilterDepartment('all');
+      setFilterBrand('all');
     }
   }, [initialSearch]);
 
@@ -717,6 +722,24 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
     } catch(e) { alert('更新失敗：' + (e.message || '伺服器錯誤')); }
   };
 
+  // --- 動態品牌選單統計 ---
+  const brandOptions = (() => {
+    const counts = {};
+    let unknownCount = 0;
+    allDevices.forEach((d) => {
+      const b = (d.device_brand || '').trim();
+      if (!b) {
+        unknownCount += 1;
+      } else {
+        counts[b] = (counts[b] || 0) + 1;
+      }
+    });
+    const list = Object.entries(counts)
+      .map(([brand, count]) => ({ brand, count }))
+      .sort((a, b) => a.brand.localeCompare(b.brand, 'en'));
+    return { list, unknownCount };
+  })();
+
   // --- 綜合篩選邏輯 ---
   const filteredDevices = allDevices.filter(device => {
     const q = searchTerm.trim().toLowerCase();
@@ -724,9 +747,13 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                       device.android_id.toLowerCase().includes(q) ||
                       (device.notes && device.notes.toLowerCase().includes(q)) ||
                       (device.device_model && device.device_model.toLowerCase().includes(q)) ||
+                      (device.device_brand && device.device_brand.toLowerCase().includes(q)) ||
                       (device.imei && device.imei.toLowerCase().includes(q)) ||
                       (device.serial_number && device.serial_number.toLowerCase().includes(q)) ||
                       (device.current_wifi && device.current_wifi.toLowerCase().includes(q)) ||
+                      (device.wifi_bssid && device.wifi_bssid.toLowerCase().includes(q)) ||
+                      (device.indoor_floor && device.indoor_floor.toLowerCase().includes(q)) ||
+                      (device.indoor_zone && device.indoor_zone.toLowerCase().includes(q)) ||
                       (device.department_code && device.department_code.toLowerCase().includes(q)) ||
                       (device.department_name_zh && device.department_name_zh.toLowerCase().includes(q)) ||
                       (device.assigned_username && device.assigned_username.toLowerCase().includes(q));
@@ -742,7 +769,12 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
       filterDepartment === 'unassigned' ? !device.department_code :
       device.department_code === filterDepartment;
 
-    return matchText && matchOnline && matchActive && matchDepartment;
+    const matchBrand =
+      filterBrand === 'all' ? true :
+      filterBrand === 'unknown' ? !device.device_brand :
+      device.device_brand === filterBrand;
+
+    return matchText && matchOnline && matchActive && matchDepartment && matchBrand;
   }).sort((a, b) => {
     const notesA = (a.notes || '').toString();
     const notesB = (b.notes || '').toString();
@@ -797,6 +829,14 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
             <p className="text-xs text-slate-500 mt-0.5">快速檢視設備連線、所屬部門、Wi-Fi、電量走勢與遠端控制指令。</p>
           </div>
           <div className="flex flex-wrap gap-2 items-center">
+            <button
+              type="button"
+              onClick={() => { setApAnchorDraft(null); setShowApAnchorModal(true); }}
+              className="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-3 py-1 text-xs font-semibold text-indigo-700 transition"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              Wi-Fi AP 樓層設定
+            </button>
             <span className="inline-flex items-center rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-700">
               篩選顯示：{filteredDevices.length} / {allDevices.length}
             </span>
@@ -835,7 +875,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
           <input
             type="text"
             className="block w-full pl-9 pr-3 py-2 border border-slate-300 rounded-xl bg-slate-50 focus:ring-2 focus:ring-indigo-100 focus:border-indigo-500 focus:outline-none text-sm"
-            placeholder="搜尋備註名稱、Android ID、IMEI、序號、型號、Wi-Fi、部門..."
+            placeholder="搜尋備註名稱、Android ID、IMEI、序號、品牌、型號、Wi-Fi、樓層、部門..."
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
           />
@@ -855,6 +895,25 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                 {dept.dept_name_zh || dept.dept_code} ({dept.dept_code})
               </option>
             ))}
+          </select>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <label className="text-xs text-slate-600 font-semibold">品牌:</label>
+          <select
+            value={filterBrand}
+            onChange={e => setFilterBrand(e.target.value)}
+            className="border border-slate-300 rounded-xl bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100 focus:outline-none"
+          >
+            <option value="all">全部品牌</option>
+            {brandOptions.list.map(({ brand, count }) => (
+              <option key={brand} value={brand}>
+                {brand} ({count})
+              </option>
+            ))}
+            {brandOptions.unknownCount > 0 && (
+              <option value="unknown">未知品牌 ({brandOptions.unknownCount})</option>
+            )}
           </select>
         </div>
 
@@ -908,6 +967,27 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                     <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold border bg-violet-50 text-violet-700 border-violet-200">
                       <User className="w-3 h-3" />
                       {device.assigned_username}
+                    </span>
+                  )}
+                  {device.device_brand && (
+                    <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold border bg-amber-50 text-amber-800 border-amber-200">
+                      <Tag className="w-3 h-3" />
+                      {device.device_brand}
+                    </span>
+                  )}
+                  {(device.indoor_floor || device.wifi_bssid) && (
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold border ${
+                        device.indoor_floor
+                          ? 'bg-teal-50 text-teal-700 border-teal-200'
+                          : 'bg-slate-50 text-slate-600 border-slate-200'
+                      }`}
+                      title={device.wifi_bssid ? `AP BSSID: ${device.wifi_bssid}${device.wifi_rssi !== null && device.wifi_rssi !== undefined ? ` (${device.wifi_rssi} dBm)` : ''}` : ''}
+                    >
+                      <Layers className="w-3 h-3" />
+                      {device.indoor_floor
+                        ? `${device.indoor_floor}${device.indoor_zone ? ` · ${device.indoor_zone}` : ''}${device.indoor_elevation_m !== null && device.indoor_elevation_m !== undefined ? ` (${device.indoor_elevation_m}m)` : ''}`
+                        : `AP ${device.wifi_bssid.slice(-8)}${device.wifi_rssi !== null && device.wifi_rssi !== undefined ? ` (${device.wifi_rssi}dBm)` : ''}`}
                     </span>
                   )}
                 </div>
@@ -1185,10 +1265,17 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
 
               <div className="bg-white px-3.5 py-2.5 rounded-xl border border-slate-200/80 flex items-center justify-between gap-2">
                 <div className="min-w-0">
-                  <p className="text-[11px] text-slate-500 font-medium">目前 Wi-Fi</p>
+                  <p className="text-[11px] text-slate-500 font-medium">目前 Wi-Fi / 樓層</p>
                   <p className="text-sm font-bold text-slate-900 mt-0.5 truncate" title={currentWifi || '未知（或未開定位）'}>
                     {currentWifi || '未知'}
                   </p>
+                  {(liveDevice?.indoor_floor || liveDevice?.wifi_bssid) && (
+                    <p className="text-[11px] text-slate-500 truncate mt-0.5 font-mono">
+                      {liveDevice?.indoor_floor
+                        ? `${liveDevice.indoor_floor}${liveDevice.indoor_zone ? ` · ${liveDevice.indoor_zone}` : ''}${liveDevice.indoor_elevation_m !== null && liveDevice.indoor_elevation_m !== undefined ? ` (${liveDevice.indoor_elevation_m}m)` : ''}`
+                        : `${liveDevice.wifi_bssid}${liveDevice.wifi_rssi !== null && liveDevice.wifi_rssi !== undefined ? ` (${liveDevice.wifi_rssi}dBm)` : ''}`}
+                    </p>
+                  )}
                 </div>
                 <Wifi className="w-5 h-5 text-sky-500 shrink-0" />
               </div>
@@ -1231,6 +1318,10 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
               <button type="button" onClick={() => setActiveDeviceTab('location')} className={tabBtnClass('location')}>
                 <MapPin className="w-4 h-4" />
                 <span>定位軌跡</span>
+              </button>
+              <button type="button" onClick={() => setActiveDeviceTab('indoor')} className={tabBtnClass('indoor')}>
+                <Layers className="w-4 h-4" />
+                <span>室內定位</span>
               </button>
               <button type="button" onClick={() => setActiveDeviceTab('battery')} className={tabBtnClass('battery')}>
                 <TrendingUp className="w-4 h-4" />
@@ -1820,7 +1911,21 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                 </div>
               )}
 
-              {/* ===== TAB 5: 電量走勢 ===== */}
+              {/* ===== TAB 5: 室內定位 ===== */}
+              {activeDeviceTab === 'indoor' && (
+                <DeviceIndoorTab
+                  androidId={selectedDevice.android_id}
+                  liveDevice={liveDevice || selectedDevice}
+                  onQuickTagAp={(ap, existingAnchor) => {
+                    setApAnchorDraft(
+                      existingAnchor || { bssid: ap.bssid, ssid: ap.ssid || '' }
+                    );
+                    setShowApAnchorModal(true);
+                  }}
+                />
+              )}
+
+              {/* ===== TAB 6: 電量走勢 ===== */}
               {activeDeviceTab === 'battery' && (
                 <BatteryTrendChart
                   androidId={selectedDevice.android_id}
@@ -2271,6 +2376,14 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
           onClose={() => setShowScreenControl(false)}
         />
       )}
+
+      {/* ===================== Wi-Fi AP 樓層錨點設定 Modal ===================== */}
+      <WifiApAnchorModal
+        open={showApAnchorModal}
+        onClose={() => { setShowApAnchorModal(false); setApAnchorDraft(null); }}
+        initialDraft={apAnchorDraft}
+        onSaved={() => fetchDevices()}
+      />
     </div>
   );
 };

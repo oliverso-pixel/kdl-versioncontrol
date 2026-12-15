@@ -19,6 +19,7 @@ from ...core.device_commands import CommandRejected, SUPERUSER_ONLY_ACTIONS, pre
 from ...models import (
     Device, Application, Branch, Version, SystemSetting,
     UpdateLog, AdminUser, MdmNotification, MdmNotificationDelivery, MdmNotificationWebAck,
+    WifiApAnchor,
 )
 from ...models.department import Department
 import json
@@ -167,6 +168,8 @@ class DeviceWSManager:
         self.reset_nonce: Dict[str, str] = {}
         # Current Wi-Fi：裝置目前連著的 Wi-Fi 名稱（None = 不是 Wi-Fi 或讀不到）。同樣只放記憶體。
         self.current_wifi: Dict[str, Optional[str]] = {}
+        # 最新 Wi-Fi BSSID / AP 掃描快照（供前端「室內定位」即時顯示與自動探索未標記 AP）
+        self.latest_wifi_scan: Dict[str, dict] = {}
 
     async def connect(self, websocket: WebSocket, android_id: str, db: Session):
         await websocket.accept()
@@ -208,6 +211,192 @@ class DeviceWSManager:
             return False
 
 ws_manager = DeviceWSManager()
+
+
+_INVALID_BSSIDS = {"00:00:00:00:00:00", "02:00:00:00:00:00"}
+_BRAND_NORMALIZATION = {
+    "samsung": "Samsung",
+    "google": "Google",
+    "lenovo": "Lenovo",
+    "xiaomi": "Xiaomi",
+    "redmi": "Redmi",
+    "huawei": "Huawei",
+    "honor": "Honor",
+    "oppo": "OPPO",
+    "vivo": "vivo",
+    "asus": "ASUS",
+    "zebra": "Zebra",
+    "honeywell": "Honeywell",
+    "unitech": "Unitech",
+    "urovo": "Urovo",
+    "sunmi": "SUNMI",
+}
+
+
+def _normalize_bssid(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().upper().replace("-", ":")
+    if len(cleaned) != 17 or cleaned in _INVALID_BSSIDS:
+        return None
+    parts = cleaned.split(":")
+    if len(parts) != 6:
+        return None
+    for p in parts:
+        if len(p) != 2 or any(ch not in "0123456789ABCDEF" for ch in p):
+            return None
+    return cleaned
+
+
+def _safe_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _sanitize_wifi_scan_aps(raw_list: Any) -> List[dict]:
+    if not isinstance(raw_list, list):
+        return []
+    dedup: Dict[str, dict] = {}
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        bssid = _normalize_bssid(item.get("bssid"))
+        if not bssid:
+            continue
+        rssi = _safe_int(item.get("rssi"))
+        if rssi is None or rssi <= -127 or rssi >= 0:
+            continue
+        freq = _safe_int(item.get("freq") if "freq" in item else item.get("frequency")) or 0
+        raw_ssid = item.get("ssid")
+        ssid = raw_ssid.strip()[:100] if isinstance(raw_ssid, str) and raw_ssid.strip() else None
+        prev = dedup.get(bssid)
+        if prev is None or rssi > prev["rssi"]:
+            dedup[bssid] = {"bssid": bssid, "ssid": ssid, "rssi": rssi, "freq": freq}
+    return sorted(dedup.values(), key=lambda x: x["rssi"], reverse=True)[:16]
+
+
+def _extract_device_brand(device: Device) -> Optional[str]:
+    raw_brand = None
+    if device.additional_info:
+        try:
+            info = json.loads(device.additional_info) if isinstance(device.additional_info, str) else device.additional_info
+            if isinstance(info, dict):
+                raw_brand = info.get("brand") or info.get("manufacturer")
+        except Exception:
+            pass
+    if not raw_brand and device.device_model:
+        parts = str(device.device_model).strip().split()
+        if parts:
+            raw_brand = parts[0]
+    if not isinstance(raw_brand, str) or not raw_brand.strip():
+        return None
+    cleaned = raw_brand.strip()
+    mapped = _BRAND_NORMALIZATION.get(cleaned.lower())
+    if mapped:
+        return mapped
+    if cleaned.isupper() or cleaned.islower():
+        return cleaned.title()
+    return cleaned
+
+
+def _resolve_indoor_location(
+    db: Session,
+    wifi_bssid: Optional[str],
+    wifi_rssi: Optional[int],
+    wifi_freq: Optional[int],
+    scan_aps: List[dict],
+) -> Optional[dict]:
+    """依已設定的 Wi-Fi AP 錨點計算裝置目前樓層、棟別、區域、高度與平面質心座標。"""
+    ap_signals: Dict[str, dict] = {}
+    for ap in scan_aps or []:
+        ap_signals[ap["bssid"]] = {
+            "rssi": ap["rssi"],
+            "freq": ap.get("freq") or 0,
+            "connected": bool(wifi_bssid and ap["bssid"] == wifi_bssid),
+        }
+    if wifi_bssid:
+        prev = ap_signals.get(wifi_bssid)
+        ap_signals[wifi_bssid] = {
+            "rssi": wifi_rssi if wifi_rssi is not None else (prev["rssi"] if prev else -65),
+            "freq": wifi_freq if wifi_freq else (prev["freq"] if prev else 0),
+            "connected": True,
+        }
+
+    if not ap_signals:
+        return None
+
+    anchors = db.query(WifiApAnchor).filter(
+        WifiApAnchor.is_active == True,
+        WifiApAnchor.bssid.in_(list(ap_signals.keys())),
+    ).all()
+    if not anchors:
+        return None
+
+    now_hkt = hkt_naive_now()
+    floor_scores: Dict[tuple, float] = {}
+    floor_candidates: Dict[tuple, List[tuple]] = {}
+
+    for anchor in anchors:
+        anchor.last_seen_at = now_hkt
+        sig = ap_signals[anchor.bssid]
+        rssi = sig["rssi"]
+        freq = sig["freq"]
+        # 轉為線性訊號權重，5GHz 穿樓板衰減強故權重 x1.5，目前連線 AP x1.2
+        weight = 10.0 ** ((max(min(rssi, -20), -100) + 100) / 20.0)
+        if freq >= 5000:
+            weight *= 1.5
+        if sig["connected"]:
+            weight *= 1.2
+
+        key = (anchor.building or "", anchor.floor_code or "")
+        floor_scores[key] = floor_scores.get(key, 0.0) + weight
+        floor_candidates.setdefault(key, []).append((anchor, weight, rssi))
+
+    if not floor_scores:
+        return None
+
+    winning_key = max(floor_scores.items(), key=lambda kv: kv[1])[0]
+    winners = sorted(floor_candidates[winning_key], key=lambda item: item[1], reverse=True)
+    primary_anchor = winners[0][0]
+
+    # 高度優先取主導 AP 自身設定（同一樓層若有不同高度的夾層或天花板高度也可細分）
+    elevation_val = (
+        float(primary_anchor.elevation_m)
+        if primary_anchor.elevation_m is not None
+        else next((float(a.elevation_m) for a, _, _ in winners if a.elevation_m is not None), None)
+    )
+    zone_val = primary_anchor.zone_name or next((a.zone_name for a, _, _ in winners if a.zone_name), None)
+
+    xy_items = [(float(a.pos_x), float(a.pos_y), w) for a, w, _ in winners if a.pos_x is not None and a.pos_y is not None]
+    indoor_x = None
+    indoor_y = None
+    if xy_items:
+        w_sum = sum(item[2] for item in xy_items)
+        if w_sum > 0:
+            indoor_x = round(sum(item[0] * item[2] for item in xy_items) / w_sum, 3)
+            indoor_y = round(sum(item[1] * item[2] for item in xy_items) / w_sum, 3)
+
+    return {
+        "indoor_building": primary_anchor.building,
+        "indoor_floor": primary_anchor.floor_code,
+        "indoor_zone": zone_val,
+        "indoor_elevation_m": elevation_val,
+        "indoor_x": indoor_x,
+        "indoor_y": indoor_y,
+    }
 
 # ----------------- Pending-Command Queue (offline-safe push) ----------------- #
 
@@ -458,6 +647,11 @@ async def device_websocket(
                 location_source = message.get("location_source")
                 raw_wifi = message.get("wifi_ssid")
                 wifi_ssid = raw_wifi.strip() if isinstance(raw_wifi, str) and raw_wifi.strip() else None
+                wifi_bssid = _normalize_bssid(message.get("wifi_bssid"))
+                wifi_rssi = _safe_int(message.get("wifi_rssi"))
+                wifi_freq = _safe_int(message.get("wifi_frequency"))
+                wifi_scan_aps = _sanitize_wifi_scan_aps(message.get("wifi_scan_aps"))
+                wifi_scan_json = json.dumps(wifi_scan_aps, ensure_ascii=False) if wifi_scan_aps else None
 
                 # 一律由後端反查地址；Nominatim 失敗/未設定時才退回裝置回報的 address
                 # (此處尚未執行任何 SQL，5 秒反查預算不會佔住 DB 連線)
@@ -470,7 +664,9 @@ async def device_websocket(
                 # 將所有同步 DB 寫入丟去 threadpool，不阻塞 WS event loop
                 # (這樣其他裝置的 WS 封包仍可在 DB IO 期間被處理)
                 def _persist_single_sync() -> None:
-                    if not device.gps_time or gps_time > device.gps_time:
+                    indoor = _resolve_indoor_location(db, wifi_bssid, wifi_rssi, wifi_freq, wifi_scan_aps)
+                    is_newer_report = (not device.gps_time or gps_time >= device.gps_time)
+                    if is_newer_report:
                         if message.get("battery") is not None:
                             device.battery_level = message.get("battery")
                         if boot_time is not None:
@@ -485,15 +681,37 @@ async def device_websocket(
                             device.satellites = satellites
                             device.gps_time = gps_time
                             device.location_source = location_source
+                        if wifi_bssid is not None:
+                            device.wifi_bssid = wifi_bssid
+                            device.wifi_rssi = wifi_rssi
+                            device.wifi_frequency = wifi_freq
+                        if indoor is not None:
+                            device.indoor_building = indoor["indoor_building"]
+                            device.indoor_floor = indoor["indoor_floor"]
+                            device.indoor_zone = indoor["indoor_zone"]
+                            device.indoor_elevation_m = indoor["indoor_elevation_m"]
+                            device.indoor_x = indoor["indoor_x"]
+                            device.indoor_y = indoor["indoor_y"]
+                            device.indoor_updated_at = hkt_naive_now()
 
                     device.last_check_time = get_hkt_now()
 
                     has_fix = message.get("lat") is not None and message.get("lng") is not None
-                    if has_fix or message.get("battery") is not None or wifi_ssid is not None:
+                    if (
+                        has_fix
+                        or message.get("battery") is not None
+                        or wifi_ssid is not None
+                        or wifi_bssid is not None
+                        or bool(wifi_scan_aps)
+                    ):
                         db.execute(text("""
                             INSERT INTO device_location_history
-                            (device_id, latitude, longitude, battery_level, route, altitude, address, satellites, gps_time, connection_status, wifi_ssid)
-                            VALUES (:d_id, :lat, :lng, :bat, :route, :alt, :addr, :sat, :gps_time, :conn_status, :wifi_ssid)
+                            (device_id, latitude, longitude, battery_level, route, altitude, address, satellites, gps_time, connection_status, wifi_ssid,
+                             wifi_bssid, wifi_rssi, wifi_frequency, wifi_scan_json,
+                             indoor_building, indoor_floor, indoor_zone, indoor_elevation_m, indoor_x, indoor_y)
+                            VALUES (:d_id, :lat, :lng, :bat, :route, :alt, :addr, :sat, :gps_time, :conn_status, :wifi_ssid,
+                             :wifi_bssid, :wifi_rssi, :wifi_frequency, :wifi_scan_json,
+                             :indoor_building, :indoor_floor, :indoor_zone, :indoor_elevation_m, :indoor_x, :indoor_y)
                         """), {
                             "d_id": device.id,
                             "lat": message.get("lat"),
@@ -506,6 +724,16 @@ async def device_websocket(
                             "gps_time": gps_time,
                             "conn_status": conn_status,
                             "wifi_ssid": wifi_ssid,
+                            "wifi_bssid": wifi_bssid,
+                            "wifi_rssi": wifi_rssi,
+                            "wifi_frequency": wifi_freq,
+                            "wifi_scan_json": wifi_scan_json,
+                            "indoor_building": indoor["indoor_building"] if indoor else None,
+                            "indoor_floor": indoor["indoor_floor"] if indoor else None,
+                            "indoor_zone": indoor["indoor_zone"] if indoor else None,
+                            "indoor_elevation_m": indoor["indoor_elevation_m"] if indoor else None,
+                            "indoor_x": indoor["indoor_x"] if indoor else None,
+                            "indoor_y": indoor["indoor_y"] if indoor else None,
                         })
 
                     db.commit()
@@ -572,6 +800,15 @@ async def device_websocket(
                 # Current Wi-Fi：舊版 App 與補送的舊紀錄不帶此欄位 → 不更新
                 if "wifi_ssid" in message and isinstance(message["wifi_ssid"], (str, type(None))):
                     ws_manager.current_wifi[android_id] = message["wifi_ssid"]
+                if wifi_bssid is not None or wifi_scan_aps or wifi_ssid is not None:
+                    ws_manager.latest_wifi_scan[android_id] = {
+                        "wifi_ssid": wifi_ssid,
+                        "wifi_bssid": wifi_bssid,
+                        "wifi_rssi": wifi_rssi,
+                        "wifi_frequency": wifi_freq,
+                        "scan_aps": wifi_scan_aps,
+                        "updated_at": hkt_naive_to_iso(hkt_naive_now()),
+                    }
 
 
                 await websocket.send_json({
@@ -642,6 +879,11 @@ async def device_websocket(
 
                     raw_item_wifi = it.get("wifi_ssid")
                     item_wifi = raw_item_wifi.strip() if isinstance(raw_item_wifi, str) and raw_item_wifi.strip() else None
+                    item_bssid = _normalize_bssid(it.get("wifi_bssid"))
+                    item_rssi = _safe_int(it.get("wifi_rssi"))
+                    item_freq = _safe_int(it.get("wifi_frequency"))
+                    item_scan_aps = _sanitize_wifi_scan_aps(it.get("wifi_scan_aps"))
+                    item_scan_json = json.dumps(item_scan_aps, ensure_ascii=False) if item_scan_aps else None
 
                     parsed_items.append({
                         "gps_time": gt,
@@ -656,6 +898,11 @@ async def device_websocket(
                         "location_source": it.get("location_source"),
                         "client_address": it.get("address", it.get("Address")),
                         "wifi_ssid": item_wifi,
+                        "wifi_bssid": item_bssid,
+                        "wifi_rssi": item_rssi,
+                        "wifi_frequency": item_freq,
+                        "wifi_scan_aps": item_scan_aps,
+                        "wifi_scan_json": item_scan_json,
                     })
 
                 # 伺服器端 coalescing：電量用「最新 GPStime」那筆；
@@ -663,6 +910,8 @@ async def device_websocket(
                 latest = max(parsed_items, key=lambda x: x["gps_time"])
                 fixed_items = [p for p in parsed_items if p["lat"] is not None and p["lng"] is not None]
                 latest_fix = max(fixed_items, key=lambda x: x["gps_time"]) if fixed_items else None
+                wifi_items = [p for p in parsed_items if p["wifi_bssid"] is not None or p["wifi_scan_aps"]]
+                latest_wifi = max(wifi_items, key=lambda x: x["gps_time"]) if wifi_items else None
 
                 # 只對 latest_fix 做一次 reverse geocode (避免 N 次外部呼叫)
                 latest_address = None
@@ -674,6 +923,14 @@ async def device_websocket(
                 # 將所有同步 DB 寫入丟去 threadpool，避免阻塞 WS 的 event loop
                 # (這是本次重點：其他裝置的 WS 封包能在 DB IO 期間繼續被處理)
                 def _persist_batch_sync() -> int:
+                    for p in parsed_items:
+                        if p["wifi_bssid"] is not None or p["wifi_scan_aps"]:
+                            p["indoor"] = _resolve_indoor_location(
+                                db, p["wifi_bssid"], p["wifi_rssi"], p["wifi_frequency"], p["wifi_scan_aps"]
+                            )
+                        else:
+                            p["indoor"] = None
+
                     if not device.gps_time or latest["gps_time"] > device.gps_time:
                         if latest["battery"] is not None:
                             device.battery_level = latest["battery"]
@@ -688,6 +945,20 @@ async def device_websocket(
                         device.satellites = latest_fix["satellites"]
                         device.gps_time = latest_fix["gps_time"]
                         device.location_source = latest_fix["location_source"]
+                    if latest_wifi is not None and (not device.gps_time or latest_wifi["gps_time"] >= device.gps_time):
+                        if latest_wifi["wifi_bssid"] is not None:
+                            device.wifi_bssid = latest_wifi["wifi_bssid"]
+                            device.wifi_rssi = latest_wifi["wifi_rssi"]
+                            device.wifi_frequency = latest_wifi["wifi_frequency"]
+                        lw_indoor = latest_wifi.get("indoor")
+                        if lw_indoor is not None:
+                            device.indoor_building = lw_indoor["indoor_building"]
+                            device.indoor_floor = lw_indoor["indoor_floor"]
+                            device.indoor_zone = lw_indoor["indoor_zone"]
+                            device.indoor_elevation_m = lw_indoor["indoor_elevation_m"]
+                            device.indoor_x = lw_indoor["indoor_x"]
+                            device.indoor_y = lw_indoor["indoor_y"]
+                            device.indoor_updated_at = hkt_naive_now()
 
                     device.last_check_time = get_hkt_now()
 
@@ -704,17 +975,33 @@ async def device_websocket(
                             "gps_time": p["gps_time"],
                             "conn_status": p["conn_status"],
                             "wifi_ssid": p["wifi_ssid"],
+                            "wifi_bssid": p["wifi_bssid"],
+                            "wifi_rssi": p["wifi_rssi"],
+                            "wifi_frequency": p["wifi_frequency"],
+                            "wifi_scan_json": p["wifi_scan_json"],
+                            "indoor_building": p["indoor"]["indoor_building"] if p.get("indoor") else None,
+                            "indoor_floor": p["indoor"]["indoor_floor"] if p.get("indoor") else None,
+                            "indoor_zone": p["indoor"]["indoor_zone"] if p.get("indoor") else None,
+                            "indoor_elevation_m": p["indoor"]["indoor_elevation_m"] if p.get("indoor") else None,
+                            "indoor_x": p["indoor"]["indoor_x"] if p.get("indoor") else None,
+                            "indoor_y": p["indoor"]["indoor_y"] if p.get("indoor") else None,
                         }
                         for p in parsed_items
                         if (p["lat"] is not None and p["lng"] is not None)
                         or p["battery"] is not None
                         or p["wifi_ssid"] is not None
+                        or p["wifi_bssid"] is not None
+                        or bool(p["wifi_scan_aps"])
                     ]
                     if history_rows:
                         db.execute(text("""
                             INSERT INTO device_location_history
-                            (device_id, latitude, longitude, battery_level, route, altitude, address, satellites, gps_time, connection_status, wifi_ssid)
-                            VALUES (:d_id, :lat, :lng, :bat, :route, :alt, :addr, :sat, :gps_time, :conn_status, :wifi_ssid)
+                            (device_id, latitude, longitude, battery_level, route, altitude, address, satellites, gps_time, connection_status, wifi_ssid,
+                             wifi_bssid, wifi_rssi, wifi_frequency, wifi_scan_json,
+                             indoor_building, indoor_floor, indoor_zone, indoor_elevation_m, indoor_x, indoor_y)
+                            VALUES (:d_id, :lat, :lng, :bat, :route, :alt, :addr, :sat, :gps_time, :conn_status, :wifi_ssid,
+                             :wifi_bssid, :wifi_rssi, :wifi_frequency, :wifi_scan_json,
+                             :indoor_building, :indoor_floor, :indoor_zone, :indoor_elevation_m, :indoor_x, :indoor_y)
                         """), history_rows)
 
                     db.commit()
@@ -2037,6 +2324,7 @@ async def get_all_devices_v2(db: Session = Depends(get_db), token: dict = Depend
             "imei": d.imei,
             "serial_number": d.serial_number,
             "device_model": d.device_model,
+            "device_brand": _extract_device_brand(d),
             "device_api_key": d.device_api_key,
             "is_online": bool(d.is_online),
             "battery_level": d.battery_level,
@@ -2055,6 +2343,17 @@ async def get_all_devices_v2(db: Session = Depends(get_db), token: dict = Depend
                 and d.android_id in ws_manager.reset_nonce
             ),
             "current_wifi": ws_manager.current_wifi.get(d.android_id),
+            "wifi_bssid": d.wifi_bssid,
+            "wifi_rssi": d.wifi_rssi,
+            "wifi_frequency": d.wifi_frequency,
+            "wifi_scan_count": len((ws_manager.latest_wifi_scan.get(d.android_id) or {}).get("scan_aps") or []),
+            "indoor_building": d.indoor_building,
+            "indoor_floor": d.indoor_floor,
+            "indoor_zone": d.indoor_zone,
+            "indoor_elevation_m": float(d.indoor_elevation_m) if d.indoor_elevation_m is not None else None,
+            "indoor_x": float(d.indoor_x) if d.indoor_x is not None else None,
+            "indoor_y": float(d.indoor_y) if d.indoor_y is not None else None,
+            "indoor_updated_at": hkt_naive_to_iso(d.indoor_updated_at),
             "boot_time": d.boot_time.isoformat() if d.boot_time else None,
             "location_source": d.location_source,
             "department_code": d.department_code,
@@ -2732,3 +3031,398 @@ async def ack_web_notification(
         "notification_id": notification_id,
         "acknowledged_at": hkt_naive_to_iso(existing.acknowledged_at),
     }
+
+
+# ----------------- 工廠 Wi-Fi 室內定位與 AP 錨點管理 ----------------- #
+
+
+class WifiApAnchorPayload(BaseModel):
+    bssid: str
+    ssid: Optional[str] = None
+    ap_name: Optional[str] = None
+    building: Optional[str] = None
+    floor_code: Optional[str] = None
+    zone_name: Optional[str] = None
+    elevation_m: Optional[float] = None
+    pos_x: Optional[float] = None
+    pos_y: Optional[float] = None
+    notes: Optional[str] = None
+    is_active: bool = True
+
+
+def _serialize_anchor(anchor: WifiApAnchor) -> dict:
+    return {
+        "id": anchor.id,
+        "bssid": anchor.bssid,
+        "ssid": anchor.ssid,
+        "ap_name": anchor.ap_name,
+        "building": anchor.building,
+        "floor_code": anchor.floor_code,
+        "zone_name": anchor.zone_name,
+        "elevation_m": float(anchor.elevation_m) if anchor.elevation_m is not None else None,
+        "pos_x": float(anchor.pos_x) if anchor.pos_x is not None else None,
+        "pos_y": float(anchor.pos_y) if anchor.pos_y is not None else None,
+        "notes": anchor.notes,
+        "is_active": bool(anchor.is_active),
+        "last_seen_at": hkt_naive_to_iso(anchor.last_seen_at),
+        "created_at": hkt_naive_to_iso(anchor.created_at),
+        "updated_at": hkt_naive_to_iso(anchor.updated_at),
+    }
+
+
+def _refresh_devices_for_bssid(db: Session, bssid: str):
+    """新增／更新 AP 錨點後，即時重算目前連線或掃描到此 BSSID 的裝置室內位置"""
+    candidate_aids = {
+        aid for aid, snap in ws_manager.latest_wifi_scan.items()
+        if snap.get("wifi_bssid") == bssid or any(ap.get("bssid") == bssid for ap in (snap.get("scan_aps") or []))
+    }
+    db_devices = db.query(Device).filter(
+        or_(Device.wifi_bssid == bssid, Device.android_id.in_(list(candidate_aids)) if candidate_aids else False)
+    ).all()
+    if not db_devices:
+        return
+    now_hkt = hkt_naive_now()
+    for dev in db_devices:
+        snap = ws_manager.latest_wifi_scan.get(dev.android_id) or {}
+        resolved = _resolve_indoor_location(
+            db,
+            snap.get("wifi_bssid") or dev.wifi_bssid,
+            snap.get("wifi_rssi") if snap.get("wifi_rssi") is not None else dev.wifi_rssi,
+            snap.get("wifi_frequency") or dev.wifi_frequency,
+            snap.get("scan_aps") or [],
+        )
+        if resolved:
+            dev.indoor_building = resolved["indoor_building"]
+            dev.indoor_floor = resolved["indoor_floor"]
+            dev.indoor_zone = resolved["indoor_zone"]
+            dev.indoor_elevation_m = resolved["indoor_elevation_m"]
+            dev.indoor_x = resolved["indoor_x"]
+            dev.indoor_y = resolved["indoor_y"]
+            dev.indoor_updated_at = now_hkt
+    db.commit()
+
+
+@router.get("/admin/devices/{android_id}/indoor-history")
+async def get_device_indoor_history(
+    android_id: str,
+    target_date: Optional[date] = Query(None, alias="date"),
+    limit: int = Query(100, ge=1, le=500),
+    db: Session = Depends(get_db),
+    token: dict = Depends(verify_token),
+):
+    """[V2 Web Panel] 取得裝置室內定位彙總、最近一次掃描到的周邊 AP 與歷史紀錄"""
+    device = db.query(Device).filter(Device.android_id == android_id).first()
+    if not device:
+        raise HTTPException(status_code=404, detail="Device not found")
+
+    if target_date is not None:
+        day_start = datetime.combine(target_date, time.min)
+        query = text("""
+            SELECT COALESCE(gps_time, created_at) AS point_time,
+                   connection_status, wifi_ssid, wifi_bssid, wifi_rssi, wifi_frequency, wifi_scan_json,
+                   indoor_building, indoor_floor, indoor_zone, indoor_elevation_m, indoor_x, indoor_y
+            FROM device_location_history
+            WHERE device_id = :d_id
+              AND (wifi_bssid IS NOT NULL OR wifi_ssid IS NOT NULL OR indoor_floor IS NOT NULL OR wifi_scan_json IS NOT NULL)
+              AND COALESCE(gps_time, created_at) >= :day_start
+              AND COALESCE(gps_time, created_at) < :day_end
+            ORDER BY point_time DESC
+            LIMIT :limit
+        """)
+        params = {
+            "d_id": device.id,
+            "day_start": day_start,
+            "day_end": day_start + timedelta(days=1),
+            "limit": limit,
+        }
+    else:
+        query = text("""
+            SELECT COALESCE(gps_time, created_at) AS point_time,
+                   connection_status, wifi_ssid, wifi_bssid, wifi_rssi, wifi_frequency, wifi_scan_json,
+                   indoor_building, indoor_floor, indoor_zone, indoor_elevation_m, indoor_x, indoor_y
+            FROM device_location_history
+            WHERE device_id = :d_id
+              AND (wifi_bssid IS NOT NULL OR wifi_ssid IS NOT NULL OR indoor_floor IS NOT NULL OR wifi_scan_json IS NOT NULL)
+            ORDER BY point_time DESC
+            LIMIT :limit
+        """)
+        params = {"d_id": device.id, "limit": limit}
+
+    rows = db.execute(query, params).fetchall()
+
+    # 取得最新周邊掃描快照（記憶體優先，沒有則從 DB 最新一筆 wifi_scan_json 回退）
+    latest_scan = dict(ws_manager.latest_wifi_scan.get(android_id) or {})
+    if not latest_scan.get("scan_aps"):
+        for r in rows:
+            if r.wifi_scan_json:
+                parsed = _safe_parse_json(r.wifi_scan_json)
+                if isinstance(parsed, list) and parsed:
+                    latest_scan = {
+                        "wifi_ssid": r.wifi_ssid,
+                        "wifi_bssid": r.wifi_bssid,
+                        "wifi_rssi": r.wifi_rssi,
+                        "wifi_frequency": r.wifi_frequency,
+                        "scan_aps": parsed,
+                        "updated_at": hkt_naive_to_iso(r.point_time),
+                    }
+                    break
+
+    scan_aps = list(latest_scan.get("scan_aps") or [])
+    anchor_bssids = {ap.get("bssid") for ap in scan_aps if ap.get("bssid")}
+    if latest_scan.get("wifi_bssid"):
+        anchor_bssids.add(latest_scan["wifi_bssid"])
+    if device.wifi_bssid:
+        anchor_bssids.add(device.wifi_bssid)
+
+    anchor_map = {}
+    if anchor_bssids:
+        anchors = db.query(WifiApAnchor).filter(
+            WifiApAnchor.is_active == True,
+            WifiApAnchor.bssid.in_(list(anchor_bssids)),
+        ).all()
+        anchor_map = {a.bssid: _serialize_anchor(a) for a in anchors}
+
+    annotated_scan_aps = []
+    for ap in scan_aps:
+        bssid = ap.get("bssid")
+        anchor_info = anchor_map.get(bssid)
+        annotated_scan_aps.append({
+            **ap,
+            "is_connected": bool(bssid and bssid == (latest_scan.get("wifi_bssid") or device.wifi_bssid)),
+            "anchor": anchor_info,
+        })
+
+    return {
+        "android_id": device.android_id,
+        "current": {
+            "wifi_ssid": ws_manager.current_wifi.get(device.android_id) or latest_scan.get("wifi_ssid"),
+            "wifi_bssid": device.wifi_bssid or latest_scan.get("wifi_bssid"),
+            "wifi_rssi": device.wifi_rssi if device.wifi_rssi is not None else latest_scan.get("wifi_rssi"),
+            "wifi_frequency": device.wifi_frequency or latest_scan.get("wifi_frequency"),
+            "connected_anchor": anchor_map.get(device.wifi_bssid or latest_scan.get("wifi_bssid")),
+            "indoor_building": device.indoor_building,
+            "indoor_floor": device.indoor_floor,
+            "indoor_zone": device.indoor_zone,
+            "indoor_elevation_m": float(device.indoor_elevation_m) if device.indoor_elevation_m is not None else None,
+            "indoor_x": float(device.indoor_x) if device.indoor_x is not None else None,
+            "indoor_y": float(device.indoor_y) if device.indoor_y is not None else None,
+            "indoor_updated_at": hkt_naive_to_iso(device.indoor_updated_at),
+        },
+        "latest_scan": {
+            **latest_scan,
+            "scan_aps": annotated_scan_aps,
+        },
+        "history": [
+            {
+                "time": hkt_naive_to_iso(r.point_time),
+                "connection_status": r.connection_status,
+                "wifi_ssid": r.wifi_ssid,
+                "wifi_bssid": r.wifi_bssid,
+                "wifi_rssi": r.wifi_rssi,
+                "wifi_frequency": r.wifi_frequency,
+                "scan_count": len(_safe_parse_json(r.wifi_scan_json) or []) if r.wifi_scan_json else 0,
+                "indoor_building": r.indoor_building,
+                "indoor_floor": r.indoor_floor,
+                "indoor_zone": r.indoor_zone,
+                "indoor_elevation_m": float(r.indoor_elevation_m) if r.indoor_elevation_m is not None else None,
+                "indoor_x": float(r.indoor_x) if r.indoor_x is not None else None,
+                "indoor_y": float(r.indoor_y) if r.indoor_y is not None else None,
+            }
+            for r in rows
+        ],
+    }
+
+
+@router.get("/admin/indoor/ap-anchors")
+async def list_indoor_ap_anchors(
+    db: Session = Depends(get_db),
+    token: dict = Depends(verify_token),
+):
+    """[V2 Web Panel] 列出已設定的 Wi-Fi AP 樓層錨點，並自動彙整裝置掃描到的未標記 AP"""
+    anchors = db.query(WifiApAnchor).order_by(
+        WifiApAnchor.building.asc(),
+        WifiApAnchor.floor_code.asc(),
+        WifiApAnchor.ap_name.asc(),
+        WifiApAnchor.bssid.asc(),
+    ).all()
+    mapped_bssids = {a.bssid for a in anchors}
+
+    discovered: Dict[str, dict] = {}
+
+    def _accumulate(bssid_raw, ssid_raw, rssi_val, freq_val, seen_at, device_aid):
+        bssid = _normalize_bssid(bssid_raw)
+        if not bssid or bssid in mapped_bssids:
+            return
+        entry = discovered.get(bssid)
+        if entry is None:
+            entry = {
+                "bssid": bssid,
+                "ssid": ssid_raw,
+                "max_rssi": rssi_val,
+                "freq": freq_val,
+                "devices": set(),
+                "last_seen_at": seen_at,
+            }
+            discovered[bssid] = entry
+        if not entry["ssid"] and ssid_raw:
+            entry["ssid"] = ssid_raw
+        if rssi_val is not None and (entry["max_rssi"] is None or rssi_val > entry["max_rssi"]):
+            entry["max_rssi"] = rssi_val
+            if freq_val:
+                entry["freq"] = freq_val
+        if not entry["freq"] and freq_val:
+            entry["freq"] = freq_val
+        if device_aid:
+            entry["devices"].add(device_aid)
+        if seen_at and (not entry["last_seen_at"] or seen_at > entry["last_seen_at"]):
+            entry["last_seen_at"] = seen_at
+
+    for aid, snap in ws_manager.latest_wifi_scan.items():
+        seen_at = snap.get("updated_at")
+        _accumulate(
+            snap.get("wifi_bssid"),
+            snap.get("wifi_ssid"),
+            snap.get("wifi_rssi"),
+            snap.get("wifi_frequency"),
+            seen_at,
+            aid,
+        )
+        for ap in snap.get("scan_aps") or []:
+            _accumulate(
+                ap.get("bssid"),
+                ap.get("ssid"),
+                ap.get("rssi"),
+                ap.get("freq"),
+                seen_at,
+                aid,
+            )
+
+    # 補充近期 DB 歷史中看到的 BSSID（即使重啟後記憶體尚未重報也能列出）
+    recent_rows = db.execute(text("""
+        SELECT dlh.device_id, d.android_id, dlh.wifi_bssid, dlh.wifi_ssid, dlh.wifi_rssi, dlh.wifi_frequency,
+               dlh.wifi_scan_json, COALESCE(dlh.gps_time, dlh.created_at) AS seen_at
+        FROM device_location_history dlh
+        INNER JOIN devices d ON d.id = dlh.device_id
+        WHERE dlh.wifi_bssid IS NOT NULL OR dlh.wifi_scan_json IS NOT NULL
+        ORDER BY dlh.id DESC
+        LIMIT 200
+    """)).fetchall()
+    for r in recent_rows:
+        seen_iso = hkt_naive_to_iso(r.seen_at)
+        _accumulate(r.wifi_bssid, r.wifi_ssid, r.wifi_rssi, r.wifi_frequency, seen_iso, r.android_id)
+        if r.wifi_scan_json:
+            parsed = _safe_parse_json(r.wifi_scan_json)
+            if isinstance(parsed, list):
+                for ap in parsed:
+                    if isinstance(ap, dict):
+                        _accumulate(ap.get("bssid"), ap.get("ssid"), ap.get("rssi"), ap.get("freq"), seen_iso, r.android_id)
+
+    discovered_list = sorted(
+        [
+            {
+                "bssid": item["bssid"],
+                "ssid": item["ssid"],
+                "max_rssi": item["max_rssi"],
+                "freq": item["freq"],
+                "device_count": len(item["devices"]),
+                "last_seen_at": item["last_seen_at"],
+            }
+            for item in discovered.values()
+        ],
+        key=lambda x: (x["device_count"], x["max_rssi"] if x["max_rssi"] is not None else -999),
+        reverse=True,
+    )
+
+    return {
+        "anchors": [_serialize_anchor(a) for a in anchors],
+        "discovered_aps": discovered_list,
+    }
+
+
+@router.post("/admin/indoor/ap-anchors")
+async def upsert_indoor_ap_anchor(
+    payload: WifiApAnchorPayload,
+    db: Session = Depends(get_db),
+    token: dict = Depends(verify_token),
+):
+    """[V2 Web Panel] 新增或更新 Wi-Fi AP 樓層／區域／高度錨點"""
+    bssid = _normalize_bssid(payload.bssid)
+    if not bssid:
+        raise HTTPException(status_code=422, detail="BSSID 格式無效，請輸入如 AA:BB:CC:DD:EE:FF")
+
+    anchor = db.query(WifiApAnchor).filter(WifiApAnchor.bssid == bssid).first()
+    if not anchor:
+        anchor = WifiApAnchor(bssid=bssid)
+        db.add(anchor)
+
+    anchor.ssid = payload.ssid.strip() if payload.ssid and payload.ssid.strip() else None
+    anchor.ap_name = payload.ap_name.strip() if payload.ap_name and payload.ap_name.strip() else None
+    anchor.building = payload.building.strip() if payload.building and payload.building.strip() else None
+    anchor.floor_code = payload.floor_code.strip() if payload.floor_code and payload.floor_code.strip() else None
+    anchor.zone_name = payload.zone_name.strip() if payload.zone_name and payload.zone_name.strip() else None
+    anchor.elevation_m = payload.elevation_m
+    anchor.pos_x = payload.pos_x
+    anchor.pos_y = payload.pos_y
+    anchor.notes = payload.notes.strip() if payload.notes and payload.notes.strip() else None
+    anchor.is_active = bool(payload.is_active)
+
+    db.commit()
+    db.refresh(anchor)
+    _refresh_devices_for_bssid(db, bssid)
+    return {"status": "success", "anchor": _serialize_anchor(anchor)}
+
+
+@router.put("/admin/indoor/ap-anchors/{anchor_id}")
+async def update_indoor_ap_anchor(
+    anchor_id: int,
+    payload: WifiApAnchorPayload,
+    db: Session = Depends(get_db),
+    token: dict = Depends(verify_token),
+):
+    """[V2 Web Panel] 編輯指定 Wi-Fi AP 錨點"""
+    anchor = db.query(WifiApAnchor).filter(WifiApAnchor.id == anchor_id).first()
+    if not anchor:
+        raise HTTPException(status_code=404, detail="找不到指定 AP 錨點")
+
+    bssid = _normalize_bssid(payload.bssid)
+    if not bssid:
+        raise HTTPException(status_code=422, detail="BSSID 格式無效，請輸入如 AA:BB:CC:DD:EE:FF")
+
+    conflict = db.query(WifiApAnchor).filter(
+        WifiApAnchor.bssid == bssid,
+        WifiApAnchor.id != anchor_id,
+    ).first()
+    if conflict:
+        raise HTTPException(status_code=409, detail="此 BSSID 已被其他錨點使用")
+
+    anchor.bssid = bssid
+    anchor.ssid = payload.ssid.strip() if payload.ssid and payload.ssid.strip() else None
+    anchor.ap_name = payload.ap_name.strip() if payload.ap_name and payload.ap_name.strip() else None
+    anchor.building = payload.building.strip() if payload.building and payload.building.strip() else None
+    anchor.floor_code = payload.floor_code.strip() if payload.floor_code and payload.floor_code.strip() else None
+    anchor.zone_name = payload.zone_name.strip() if payload.zone_name and payload.zone_name.strip() else None
+    anchor.elevation_m = payload.elevation_m
+    anchor.pos_x = payload.pos_x
+    anchor.pos_y = payload.pos_y
+    anchor.notes = payload.notes.strip() if payload.notes and payload.notes.strip() else None
+    anchor.is_active = bool(payload.is_active)
+
+    db.commit()
+    db.refresh(anchor)
+    _refresh_devices_for_bssid(db, bssid)
+    return {"status": "success", "anchor": _serialize_anchor(anchor)}
+
+
+@router.delete("/admin/indoor/ap-anchors/{anchor_id}")
+async def delete_indoor_ap_anchor(
+    anchor_id: int,
+    db: Session = Depends(get_db),
+    token: dict = Depends(verify_token),
+):
+    """[V2 Web Panel] 刪除指定 Wi-Fi AP 錨點"""
+    anchor = db.query(WifiApAnchor).filter(WifiApAnchor.id == anchor_id).first()
+    if not anchor:
+        raise HTTPException(status_code=404, detail="找不到指定 AP 錨點")
+    db.delete(anchor)
+    db.commit()
+    return {"status": "success"}

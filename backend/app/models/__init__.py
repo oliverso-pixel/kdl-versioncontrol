@@ -7,6 +7,7 @@ from .api_key import ApiKey
 from .system_setting import SystemSetting
 from .admin_user import AdminUser
 from .notification import MdmNotification, MdmNotificationDelivery, MdmNotificationWebAck
+from .indoor_location import WifiApAnchor
 
 __all__ = [
     "Application", 
@@ -20,4 +21,5 @@ __all__ = [
     "MdmNotification",
     "MdmNotificationDelivery",
     "MdmNotificationWebAck",
+    "WifiApAnchor",
 ]

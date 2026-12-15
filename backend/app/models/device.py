@@ -39,6 +39,18 @@ class Device(Base):
     boot_time = Column(DateTime, nullable=True)          # 裝置開機時間
     location_source = Column(String(20), nullable=True)  # fused / gps / network / passive
 
+    # 工廠室內 Wi-Fi 定位欄位（樓層 / 高度 / 區域 / 預留平面座標）
+    wifi_bssid = Column(String(32), nullable=True)
+    wifi_rssi = Column(Integer, nullable=True)
+    wifi_frequency = Column(Integer, nullable=True)
+    indoor_building = Column(String(100), nullable=True)
+    indoor_floor = Column(String(30), nullable=True)
+    indoor_zone = Column(String(100), nullable=True)
+    indoor_elevation_m = Column(Numeric(8, 2), nullable=True)
+    indoor_x = Column(Numeric(10, 3), nullable=True)
+    indoor_y = Column(Numeric(10, 3), nullable=True)
+    indoor_updated_at = Column(DateTime, nullable=True)
+
     created_at = Column(DateTime, default=get_hkt_now)
     updated_at = Column(DateTime, default=get_hkt_now, onupdate=get_hkt_now)
     

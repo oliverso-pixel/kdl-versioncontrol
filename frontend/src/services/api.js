@@ -358,6 +358,34 @@ class ApiService {
     params.append('limit', String(limit));
     return this.request(`/api/v2/admin/devices/${encodeURIComponent(androidId)}/battery-history?${params.toString()}`);
   }
+
+  // Factory Wi-Fi Indoor Positioning & AP Anchors
+  async getDeviceIndoorHistory(androidId, { date = null, limit = 100 } = {}) {
+    const params = new URLSearchParams();
+    if (date) params.append('date', date);
+    params.append('limit', String(limit));
+    return this.request(`/api/v2/admin/devices/${encodeURIComponent(androidId)}/indoor-history?${params.toString()}`);
+  }
+  async getIndoorApAnchors() {
+    return this.request('/api/v2/admin/indoor/ap-anchors');
+  }
+  async saveIndoorApAnchor(data) {
+    return this.request('/api/v2/admin/indoor/ap-anchors', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+  async updateIndoorApAnchor(anchorId, data) {
+    return this.request(`/api/v2/admin/indoor/ap-anchors/${anchorId}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  }
+  async deleteIndoorApAnchor(anchorId) {
+    return this.request(`/api/v2/admin/indoor/ap-anchors/${anchorId}`, {
+      method: 'DELETE',
+    });
+  }
   // System settings
   async getSystemSettings() {
     return this.request('/api/admin/settings');
