@@ -11,9 +11,14 @@ from pydantic import BaseModel, Field
 from jose import jwt, JWTError
 
 from ...database import get_db, SessionLocal
-from ...core.security import create_access_token 
+from ...core.security import create_access_token, verify_token
+from ...core.system_settings import (
+    get_max_login_attempts,
+    get_session_timeout_minutes,
+    get_system_name,
+)
 from ...config import settings
-from ...models.admin_user import AdminUser 
+from ...models.admin_user import AdminUser
 
 router = APIRouter(tags=["Auth V2"])
 
@@ -43,7 +48,8 @@ async def login_v2(form_data: OAuth2PasswordRequestForm = Depends(), db: Session
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="帳號或密碼錯誤")
 
     current_username = str(user.username)
-    if not user.is_active or FAILED_LOGIN_CACHE.get(current_username, 0) >= 3:
+    max_attempts = get_max_login_attempts(db)
+    if not user.is_active or FAILED_LOGIN_CACHE.get(current_username, 0) >= max_attempts:
         user.is_active = False
         db.commit()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="ACCOUNT_LOCKED_MAX_ATTEMPTS")
@@ -51,34 +57,34 @@ async def login_v2(form_data: OAuth2PasswordRequestForm = Depends(), db: Session
     password_bytes = form_data.password.encode('utf-8')
     hashed_bytes = user.hashed_password.encode('utf-8')
     is_password_correct = bcrypt.checkpw(password_bytes, hashed_bytes)
-        
+
     if not is_password_correct:
         # 在記憶體快取中累加該使用者的錯誤次數
         if current_username not in FAILED_LOGIN_CACHE:
             FAILED_LOGIN_CACHE[current_username] = 0
-            
+
         FAILED_LOGIN_CACHE[current_username] += 1
         current_attempts = FAILED_LOGIN_CACHE[current_username]
 
-        # 判斷是否達到 3 次鎖定
-        if current_attempts >= 3:
+        # 判斷是否達到最大登入嘗試次數鎖定
+        if current_attempts >= max_attempts:
             user.is_active = False
             db.commit() # 嘗試同步資料庫（就算失敗也沒關係，因為記憶體已經鎖死了）
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, 
+                status_code=status.HTTP_400_BAD_REQUEST,
                 detail="ACCOUNT_LOCKED_MAX_ATTEMPTS"
             )
-        
-        # 未滿 3 次，計算剩餘次數並拋出錯誤
-        remaining_attempts = 3 - current_attempts
+
+        # 未滿上限，計算剩餘次數並拋出錯誤
+        remaining_attempts = max_attempts - current_attempts
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, 
+            status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"INVALID_PASSWORD_REMAINING_{remaining_attempts}"
         )
-            
+
     if current_username in FAILED_LOGIN_CACHE:
         del FAILED_LOGIN_CACHE[current_username]
-        
+
     user.last_login = datetime.now(timezone.utc)
     db.commit()
     db.refresh(user)
@@ -88,22 +94,29 @@ async def login_v2(form_data: OAuth2PasswordRequestForm = Depends(), db: Session
     user_department_code = getattr(user, "department_code", None)
     user_permission_level = getattr(user, "permission_level", 1)
 
-    access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    timeout_minutes = get_session_timeout_minutes(db)
+    is_exempt = (user.id == 1)
+    access_token_expires = timedelta(days=365) if is_exempt else timedelta(minutes=timeout_minutes)
     access_token = create_access_token(
         data={
-            "sub": str(user.username), 
+            "sub": str(user.username),
+            "user_id": user.id,
             "is_superuser": is_super,
             "app_id": user_app_id,
             "department_code": user_department_code,
-            "permission_level": user_permission_level
-        }, 
+            "permission_level": user_permission_level,
+            "session_timeout_exempt": is_exempt,
+            "session_timeout_minutes": None if is_exempt else timeout_minutes,
+        },
         expires_delta=access_token_expires
     )
-        
+
     final_response = {
-        "access_token": str(access_token), 
-        "token_type": "bearer", 
+        "access_token": str(access_token),
+        "token_type": "bearer",
         "api_version": "v2",
+        "session_timeout_exempt": is_exempt,
+        "session_timeout_minutes": None if is_exempt else timeout_minutes,
         "user": {
             "user_id": user.id,
             "user_name": str(user.username),
@@ -112,9 +125,35 @@ async def login_v2(form_data: OAuth2PasswordRequestForm = Depends(), db: Session
             "app_id": user.app_id,
             "department_code": user.department_code,
             "permission_level": user.permission_level,
+            "session_timeout_exempt": is_exempt,
+            "session_timeout_minutes": None if is_exempt else timeout_minutes,
         }
     }
     return JSONResponse(status_code=200, content=final_response)
+
+
+@router.get("/auth/session-config")
+async def get_session_config(
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(verify_token),
+):
+    """回傳目前登入帳號的會話超時設定；user_id == 1 免除超時登出"""
+    uid = token_payload.get("user_id")
+    username = token_payload.get("sub")
+    user = None
+    if uid is not None:
+        user = db.query(AdminUser).filter(AdminUser.id == uid).first()
+    if user is None and username:
+        user = db.query(AdminUser).filter(AdminUser.username == str(username)).first()
+
+    resolved_uid = user.id if user is not None else uid
+    is_exempt = (resolved_uid == 1)
+    timeout_minutes = get_session_timeout_minutes(db)
+    return {
+        "user_id": resolved_uid,
+        "session_timeout_exempt": is_exempt,
+        "session_timeout_minutes": None if is_exempt else timeout_minutes,
+    }
 
 @router.post("/auth/forgotPassword")
 async def forgot_password(
@@ -169,10 +208,11 @@ async def forgot_password(
         </div>
         """
 
+        system_name = get_system_name(db)
         mail = mt.Mail(
-            sender=mt.Address(email=SENDER_EMAIL, name=SENDER_NAME),
+            sender=mt.Address(email=SENDER_EMAIL, name=system_name or SENDER_NAME),
             to=[mt.Address(email=user.email)],
-            subject="重設您的管理員密碼",
+            subject=f"[{system_name}] 重設您的管理員密碼",
             html=email_html_content,
             category="Password Reset"
         )

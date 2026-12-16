@@ -15,6 +15,7 @@ from ..schemas.branch import Branch as BranchSchema, BranchCreate, BranchUpdate
 from ..schemas.version import Version as VersionSchema, VersionCreate, VersionUpdate
 from ..schemas.device import Device as DeviceSchema, DeviceCreate, DeviceUpdate, DeviceWithLogs
 from ..core.security import verify_token, calculate_file_hash
+from ..core.system_settings import get_max_file_size_mb
 from ..core.utils import (
     ensure_directory_exists, get_hkt_now, hkt_naive_now,
     parse_scheduled_at_hkt, hkt_naive_to_epoch_ms, hkt_naive_to_iso,
@@ -524,11 +525,13 @@ async def upload_apk(
 ):
     """Upload APK file and create version"""
     
-    # Validate file size
-    if file.size > settings.MAX_FILE_SIZE:
+    # Validate file size against dynamic system_settings.general.max_file_size (MB)
+    max_mb = get_max_file_size_mb(db)
+    max_bytes = max_mb * 1024 * 1024
+    if file.size is not None and file.size > max_bytes:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"File too large. Max size: {settings.MAX_FILE_SIZE} bytes"
+            detail=f"File too large. Max size: {max_mb} MB"
         )
     
     # Validate file type
@@ -571,9 +574,32 @@ async def upload_apk(
     file_path = os.path.join(file_dir, file_name)
     
     try:
+        written = 0
         with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+            while True:
+                chunk = file.file.read(1024 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail=f"File too large. Max size: {max_mb} MB"
+                    )
+                buffer.write(chunk)
+    except HTTPException:
+        if os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except OSError:
+                pass
+        raise
     except Exception as e:
+        if os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except OSError:
+                pass
         logger.error(f"Failed to save file: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

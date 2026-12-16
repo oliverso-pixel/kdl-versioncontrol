@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 from datetime import timedelta
 from ..database import get_db
 from ..core.security import create_access_token, verify_api_key, verify_token
+from ..core.system_settings import get_session_timeout_minutes
 from ..config import settings
 import logging
 
@@ -22,7 +23,8 @@ async def get_token(
             detail="Invalid API key"
         )
     
-    access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    timeout_minutes = get_session_timeout_minutes(db)
+    access_token_expires = timedelta(minutes=timeout_minutes)
     access_token = create_access_token(
         data={"api_key": api_key}, 
         expires_delta=access_token_expires
@@ -33,7 +35,7 @@ async def get_token(
     return {
         "access_token": access_token,
         "token_type": "bearer",
-        "expires_in": settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60
+        "expires_in": timeout_minutes * 60
     }
 
 @router.post("/api/auth/refresh")
@@ -50,7 +52,8 @@ async def refresh_token(
             detail="Invalid token"
         )
     
-    access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    timeout_minutes = get_session_timeout_minutes(db)
+    access_token_expires = timedelta(minutes=timeout_minutes)
     access_token = create_access_token(
         data={"api_key": api_key}, 
         expires_delta=access_token_expires
@@ -59,5 +62,5 @@ async def refresh_token(
     return {
         "access_token": access_token,
         "token_type": "bearer",
-        "expires_in": settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60
+        "expires_in": timeout_minutes * 60
     }

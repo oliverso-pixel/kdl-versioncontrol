@@ -2,6 +2,7 @@ import api from '../services/api';
 
 class AuthUser {
   static fromStorage() {
+    const rawTimeout = localStorage.getItem('sessionTimeoutMinutes');
     return new AuthUser({
       token: localStorage.getItem('token'),
       apiMode: localStorage.getItem('apiMode') || 'v2',
@@ -10,7 +11,9 @@ class AuthUser {
       appId: localStorage.getItem('appId'),
       departmentCode: localStorage.getItem('departmentCode'),
       isSuperuser: localStorage.getItem('isSuperuser') === 'true',
-      permissionLevel: parseInt(localStorage.getItem('permissionLevel') || '1', 10)
+      permissionLevel: parseInt(localStorage.getItem('permissionLevel') || '1', 10),
+      sessionTimeoutExempt: localStorage.getItem('sessionTimeoutExempt') === 'true',
+      sessionTimeoutMinutes: rawTimeout ? parseInt(rawTimeout, 10) : 60,
     });
   }
 
@@ -23,6 +26,8 @@ class AuthUser {
     this.departmentCode = data.departmentCode || null;
     this.isSuperuser = !!data.isSuperuser;
     this.permissionLevel = data.permissionLevel || 1;
+    this.sessionTimeoutExempt = !!data.sessionTimeoutExempt;
+    this.sessionTimeoutMinutes = data.sessionTimeoutMinutes ?? 60;
   }
 
   saveToStorage() {
@@ -34,22 +39,33 @@ class AuthUser {
     localStorage.setItem('appId', this.appId || '');
     localStorage.setItem('departmentCode', this.departmentCode || '');
     localStorage.setItem('permissionLevel', String(this.permissionLevel || 1));
+    localStorage.setItem('sessionTimeoutExempt', this.sessionTimeoutExempt ? 'true' : 'false');
+    if (this.sessionTimeoutMinutes !== null && this.sessionTimeoutMinutes !== undefined) {
+      localStorage.setItem('sessionTimeoutMinutes', String(this.sessionTimeoutMinutes));
+    } else {
+      localStorage.removeItem('sessionTimeoutMinutes');
+    }
   }
 
   static async loginWithCredentials(username, password) {
     const data = await api.loginV2(username, password);
     
     const isSuper = Boolean(data.user?.is_superuser);
+    const uid = data.user?.user_id;
+    const isExempt = Boolean(data.session_timeout_exempt ?? data.user?.session_timeout_exempt ?? (String(uid) === '1'));
+    const timeoutMins = isExempt ? null : (data.session_timeout_minutes ?? data.user?.session_timeout_minutes ?? 60);
     
     const user = new AuthUser({
       token: data.access_token,
       apiMode: 'v2',
-      userId: data.user?.user_id,
+      userId: uid,
       userName: data.user?.user_name,
       appId: data.user?.app_id,
       departmentCode: data.user?.department_code,
       isSuperuser: isSuper,
-      permissionLevel: data.user?.permission_level
+      permissionLevel: data.user?.permission_level,
+      sessionTimeoutExempt: isExempt,
+      sessionTimeoutMinutes: timeoutMins,
     });
 
     user.saveToStorage();
@@ -65,7 +81,9 @@ class AuthUser {
       apiMode: 'v1',
       userName: `API_KEY_${apiKey.substring(0, 4)}...`,
       isSuperuser: false,
-      permissionLevel: 1
+      permissionLevel: 1,
+      sessionTimeoutExempt: false,
+      sessionTimeoutMinutes: 60,
     });
 
     user.saveToStorage();
@@ -80,7 +98,9 @@ class AuthUser {
 
   static logoutAndClear() {
     const authKeys = [
-      'token', 'apiMode', 'isSuperuser', 'userId', 'userName', 'appId', 'departmentCode', 'permissionLevel'
+      'token', 'apiMode', 'isSuperuser', 'userId', 'userName',
+      'appId', 'departmentCode', 'permissionLevel',
+      'sessionTimeoutExempt', 'sessionTimeoutMinutes',
     ];
     authKeys.forEach(key => localStorage.removeItem(key));
   }

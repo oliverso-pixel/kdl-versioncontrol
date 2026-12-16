@@ -420,6 +420,11 @@ class ApiService {
       body: JSON.stringify(payload),
     });
   }
+  // V2 Session Config
+  async getSessionConfig() {
+    return this.request('/api/v2/auth/session-config');
+  }
+
   // System settings
   async getSystemSettings() {
     return this.request('/api/admin/settings');
@@ -455,15 +460,94 @@ class ApiService {
     return this.request('/api/admin/database/stats');
   }
 
+  async getDatabaseBackups() {
+    return this.request('/api/admin/database/backups');
+  }
+
   async backupDatabase() {
     return this.request('/api/admin/database/backup', {
       method: 'POST',
     });
   }
 
-  async cleanupDatabase() {
+  async downloadDatabaseBackup(filename) {
+    const token = this.token || localStorage.getItem('token') || '';
+    const response = await fetch(
+      `${API_BASE}/api/admin/database/backups/${encodeURIComponent(filename)}/download`,
+      { headers: token ? { Authorization: `Bearer ${token}` } : {} }
+    );
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({}));
+      throw new Error(err.detail || `下載失敗 (${response.status})`);
+    }
+    const blob = await response.blob();
+    const url = window.URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.URL.revokeObjectURL(url);
+  }
+
+  async deleteDatabaseBackup(filename) {
+    return this.request(`/api/admin/database/backups/${encodeURIComponent(filename)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async previewDatabaseTable(tableName, { limit = 50, offset = 0 } = {}) {
+    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    return this.request(
+      `/api/admin/database/tables/${encodeURIComponent(tableName)}/preview?${params.toString()}`
+    );
+  }
+
+  async exportDatabaseTable(tableName, format = 'csv', limit = 50000) {
+    const token = this.token || localStorage.getItem('token') || '';
+    const params = new URLSearchParams({
+      table: tableName,
+      format,
+      limit: String(limit),
+    });
+    const response = await fetch(`${API_BASE}/api/admin/database/export?${params.toString()}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({}));
+      throw new Error(err.detail || `匯出失敗 (${response.status})`);
+    }
+    const blob = await response.blob();
+    const url = window.URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    link.download = `${tableName}_${today}.${format}`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.URL.revokeObjectURL(url);
+  }
+
+  async previewDatabaseCleanup(payload) {
+    return this.request('/api/admin/database/cleanup/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async cleanupDatabase(payload = { days: 90, targets: ['update_logs', 'orphan_apks'] }) {
     return this.request('/api/admin/database/cleanup', {
       method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async optimizeDatabaseTables(tables = null) {
+    return this.request('/api/admin/database/optimize', {
+      method: 'POST',
+      body: JSON.stringify(tables ? { tables } : {}),
     });
   }
 

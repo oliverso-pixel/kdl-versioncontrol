@@ -2,13 +2,15 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from sqlalchemy import and_
 from typing import List
-from datetime import datetime
+from datetime import datetime, timedelta
+import re
 from ..database import get_db
 from ..models import SystemSetting, ApiKey
 from ..schemas.system_setting import SystemSetting as SystemSettingSchema, SystemSettingUpdate
 from ..schemas.api_key import ApiKey as ApiKeySchema, ApiKeyCreate
 from ..core.security import verify_token, generate_api_key
-from ..core.utils import get_hkt_now
+from ..core.utils import get_hkt_now, hkt_naive_now
+from ..core.system_settings import get_api_key_expiry_days, invalidate_settings_cache
 import logging
 
 logger = logging.getLogger(__name__)
@@ -31,6 +33,15 @@ async def get_system_settings(
     
     return settings_dict
 
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+_INT_SETTING_BOUNDS = {
+    ("general", "max_file_size"): (1, 5000, "最大檔案大小 (MB)"),
+    ("security", "api_key_expiry"): (0, 3650, "API 金鑰過期天數"),
+    ("security", "max_login_attempts"): (1, 50, "最大登入嘗試次數"),
+    ("security", "session_timeout"): (5, 43200, "會話超時時間 (分鐘)"),
+}
+
+
 @router.put("/settings")
 async def update_system_settings(
     settings_data: dict,
@@ -38,31 +49,55 @@ async def update_system_settings(
     token_payload: dict = Depends(verify_token)
 ):
     """Update system settings"""
-    
-    for category, settings in settings_data.items():
-        for key, value in settings.items():
+    if not isinstance(settings_data, dict):
+        raise HTTPException(status_code=422, detail="Invalid settings payload")
+
+    for category, settings_map in settings_data.items():
+        if not isinstance(settings_map, dict):
+            continue
+        for key, value in settings_map.items():
+            str_val = "" if value is None else str(value).strip()
+
+            if category == "mssql_sync" and key in ("sleep_start", "sleep_end"):
+                if not _HHMM_RE.match(str_val):
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"MSSQL 同步時間格式錯誤 ({key}): 請輸入 24 小時制 HH:MM (例如 00:00)",
+                    )
+
+            bounds = _INT_SETTING_BOUNDS.get((category, key))
+            if bounds is not None:
+                min_v, max_v, label = bounds
+                try:
+                    num = int(float(str_val))
+                except (TypeError, ValueError):
+                    raise HTTPException(status_code=422, detail=f"{label} 必須為整數")
+                if num < min_v or num > max_v:
+                    raise HTTPException(status_code=422, detail=f"{label} 須介於 {min_v} 至 {max_v} 之間")
+                str_val = str(num)
+
             setting = db.query(SystemSetting).filter(
                 and_(
                     SystemSetting.category == category,
                     SystemSetting.key == key
                 )
             ).first()
-            
+
             if setting:
-                setting.value = str(value)
+                setting.value = str_val
                 setting.updated_at = get_hkt_now()
             else:
-                # Create new setting
                 setting = SystemSetting(
                     category=category,
                     key=key,
-                    value=str(value)
+                    value=str_val
                 )
                 db.add(setting)
-    
+
     db.commit()
-    logger.info("System settings updated")
-    
+    invalidate_settings_cache()
+    logger.info("System settings updated and cache invalidated")
+
     return {"message": "Settings updated successfully"}
 
 # API Key Management
@@ -85,12 +120,17 @@ async def create_api_key(
     
     # Generate unique key
     api_key_value = generate_api_key()
-    
+    expires_at = key_data.expires_at
+    if expires_at is None:
+        expiry_days = get_api_key_expiry_days(db)
+        if expiry_days > 0:
+            expires_at = hkt_naive_now() + timedelta(days=expiry_days)
+
     api_key = ApiKey(
         name=key_data.name,
         key=api_key_value,
         description=key_data.description,
-        expires_at=key_data.expires_at
+        expires_at=expires_at
     )
     
     db.add(api_key)

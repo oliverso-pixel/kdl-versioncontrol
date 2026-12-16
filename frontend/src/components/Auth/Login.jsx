@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import AuthUser from '../../models/AuthUser'; 
+import AuthUser from '../../models/AuthUser';
+import api from '../../services/api';
 
 const Login = ({ onLogin }) => {
   const [mode, setMode] = useState('v2');
@@ -9,6 +10,20 @@ const Login = ({ onLogin }) => {
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [systemName, setSystemName] = useState('KDL 企業裝置管理中心');
+
+  useEffect(() => {
+    let cancelled = false;
+    api.getMeta()
+      .then((meta) => {
+        if (!cancelled && meta?.system_name) {
+          setSystemName(meta.system_name);
+          document.title = meta.system_name;
+        }
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -60,7 +75,7 @@ const Login = ({ onLogin }) => {
           <div className="mx-auto w-12 h-12 rounded-2xl bg-indigo-600 text-white flex items-center justify-center font-black text-lg shadow-md shadow-indigo-500/30">
             MDM
           </div>
-          <h2 className="text-2xl font-bold text-slate-900 pt-2">KDL 企業裝置管理中心</h2>
+          <h2 className="text-2xl font-bold text-slate-900 pt-2">{systemName}</h2>
           <p className="text-xs text-slate-500">請登入您的管理員帳號以繼續操作</p>
         </div>
         <form className="space-y-5" onSubmit={handleSubmit}>

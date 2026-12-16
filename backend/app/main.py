@@ -9,13 +9,14 @@ import logging
 from datetime import datetime
 from .config import settings
 from sqlalchemy import text
-from .database import engine, Base
+from .database import engine, Base, SessionLocal
 from .api import admin, statistics, database_mgmt, settings as settings_api
 from .api.v2 import websocket as v2_websocket
 from .api.v2 import version_check as v2_version_check
 from .api.v2 import screen_control as v2_screen_control
 from .api.v2 import mdm as v2_mdm
 from .api.v2 import auth as v2_auth, users as v2_users
+from .core.system_settings import get_max_file_size_mb, get_system_name
 from .core.utils import ensure_directory_exists, setup_logging, get_hkt_now
 from .core.redis_manager import redis_manager
 from .core.address_backfill import backfill_loop
@@ -235,10 +236,26 @@ async def health_check():
 
 @app.get("/api/meta")
 async def get_meta():
-    """供前端顯示：目前 API 版本與執行環境 (pro / dev)"""
+    """供前端顯示：目前 API 版本、執行環境 (pro / dev) 與系統名稱"""
+    system_name = "版本控制中心"
+    max_file_size_mb = max(1, int(settings.MAX_FILE_SIZE // (1024 * 1024)))
+    db = None
+    try:
+        db = SessionLocal()
+        system_name = get_system_name(db)
+        max_file_size_mb = get_max_file_size_mb(db)
+    except Exception as exc:
+        logger.debug(f"/api/meta 讀取系統設定失敗，使用預設值: {exc}")
+    finally:
+        if db is not None:
+            db.close()
+
     return {
         "api_version": settings.API_VERSION,
         "env": settings.ENV,
+        "is_prod": settings.IS_PROD,
+        "system_name": system_name,
+        "max_file_size_mb": max_file_size_mb,
     }
 
 @app.get("/")

@@ -16,6 +16,10 @@ class Settings(BaseSettings):
     def IS_DEV(self) -> bool:
         return self.ENV == "dev"
 
+    @property
+    def IS_PROD(self) -> bool:
+        return self.ENV == "pro"
+
     DB_HOST: str = os.getenv("DB_HOST", "localhost")
     DB_PORT: int = int(os.getenv("DB_PORT", 3306))
     DB_USER: str = os.getenv("DB_USER", "root")

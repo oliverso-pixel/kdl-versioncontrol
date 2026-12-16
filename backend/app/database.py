@@ -8,7 +8,7 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 mssql_engine = None
 MSSQLSessionLocal = None
-if settings.MSSQL_URL:
+if settings.IS_PROD and settings.MSSQL_URL:
     mssql_engine = create_engine(settings.MSSQL_URL)
     MSSQLSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=mssql_engine)
 

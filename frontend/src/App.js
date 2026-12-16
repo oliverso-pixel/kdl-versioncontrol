@@ -41,15 +41,29 @@ function MainLayout({ setIsAuthenticated }) {
   const [currentView, setCurrentView] = useState('dashboard');
   const [deviceInitialSearch, setDeviceInitialSearch] = useState('');
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [apiMeta, setApiMeta] = useState({ api_version: null, env: null });
+  const [apiMeta, setApiMeta] = useState({ api_version: null, env: null, system_name: '版本控制中心' });
   const user = AuthUser.fromStorage();
 
   useEffect(() => {
     let cancelled = false;
-    api.getMeta()
-      .then(meta => { if (!cancelled) setApiMeta(meta); })
-      .catch(() => { /* 取不到就留空；Sidebar 會 fallback 顯示 "-" */ });
-    return () => { cancelled = true; };
+    const loadMeta = () => {
+      api.getMeta()
+        .then(meta => {
+          if (!cancelled && meta) {
+            setApiMeta(meta);
+            if (meta.system_name) {
+              document.title = meta.system_name;
+            }
+          }
+        })
+        .catch(() => { /* 取不到就留空；Sidebar 會 fallback 顯示 "-" */ });
+    };
+    loadMeta();
+    window.addEventListener('system-settings-updated', loadMeta);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('system-settings-updated', loadMeta);
+    };
   }, []);
 
   const handleLogout = () => {
@@ -123,7 +137,7 @@ function MainLayout({ setIsAuthenticated }) {
                 <ShieldCheck className="w-4 h-4 text-white" />
               </div>
               <div className="min-w-0">
-                <p className="text-sm font-bold tracking-tight text-white truncate">KDL MDM</p>
+                <p className="text-sm font-bold tracking-tight text-white truncate">{apiMeta.system_name || 'KDL MDM'}</p>
                 <p className="text-[10px] text-slate-400 truncate">企業裝置管理控制台</p>
               </div>
             </div>

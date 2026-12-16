@@ -6,7 +6,7 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from sqlalchemy import and_
-from ..core.utils import get_hkt_now
+from ..core.utils import get_hkt_now, hkt_naive_now
 from ..database import get_db
 from ..models import ApiKey
 from ..config import settings
@@ -69,9 +69,11 @@ def verify_api_key(api_key: str, db: Session = None) -> bool:
         ).first()
         
         if key:
-            # Check expiration
-            if key.expires_at and key.expires_at < get_hkt_now():
-                return False
+            # Check expiration (handle naive HKT DATETIME vs aware datetime safely)
+            if key.expires_at:
+                now_ref = get_hkt_now() if key.expires_at.tzinfo is not None else hkt_naive_now()
+                if key.expires_at < now_ref:
+                    return False
             
             # Update last used
             key.last_used = get_hkt_now()

@@ -15,6 +15,7 @@ from ...core.utils import (
 )
 from ...core.redis_manager import redis_manager
 from ...core.geocoder import reverse_geocode_zh
+from ...core.system_settings import is_mssql_sync_allowed_now
 from ...core.device_commands import (
     CommandRejected,
     SUPERUSER_ONLY_ACTIONS,
@@ -135,6 +136,9 @@ async def screen_control(
 ):
     """遠端螢幕控制"""
     
+    if not settings.IS_PROD:
+        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
+
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -745,31 +749,9 @@ async def device_websocket(
 
                     db.commit()
 
-                    sleep_start_setting = db.query(SystemSetting).filter_by(category="mssql_sync", key="sleep_start").first()
-                    sleep_end_setting = db.query(SystemSetting).filter_by(category="mssql_sync", key="sleep_end").first()
-
-                    sleep_start_str = sleep_start_setting.value if sleep_start_setting else "00:00"
-                    sleep_end_str = sleep_end_setting.value if sleep_end_setting else "06:00"
-
-                    current_time = get_hkt_now().time()
-                    try:
-                        s_hr, s_min = map(int, sleep_start_str.split(':'))
-                        e_hr, e_min = map(int, sleep_end_str.split(':'))
-                        start_t = time(s_hr, s_min)
-                        end_t = time(e_hr, e_min)
-
-                        is_sleeping = False
-                        if start_t <= end_t:
-                            is_sleeping = start_t <= current_time <= end_t
-                        else:  # 跨夜情況 (例如 22:00 到 06:00)
-                            is_sleeping = current_time >= start_t or current_time <= end_t
-                    except Exception as e:
-                        logger.error(f"解析休眠時間錯誤: {e}")
-                        is_sleeping = False
-
-                    if settings.IS_DEV:
-                        logger.debug(f"[dev] 跳過 MSSQL 寫入 (status_update) | {android_id}")
-                    elif not is_sleeping and message.get("lat") and message.get("lng"):
+                    if not settings.IS_PROD:
+                        logger.debug(f"[non-prod:{settings.ENV}] 跳過 MSSQL 寫入 (status_update) | {android_id}")
+                    elif is_mssql_sync_allowed_now(db) and message.get("lat") and message.get("lng"):
                         mssql_db = next(get_mssql_db())
                         if mssql_db:
                             try:
@@ -1013,25 +995,6 @@ async def device_websocket(
 
                     db.commit()
 
-                    # MSSQL 休眠期判斷 + 批次寫入
-                    sleep_start_setting = db.query(SystemSetting).filter_by(category="mssql_sync", key="sleep_start").first()
-                    sleep_end_setting = db.query(SystemSetting).filter_by(category="mssql_sync", key="sleep_end").first()
-                    sleep_start_str = sleep_start_setting.value if sleep_start_setting else "00:00"
-                    sleep_end_str = sleep_end_setting.value if sleep_end_setting else "06:00"
-                    current_time = get_hkt_now().time()
-                    try:
-                        s_hr, s_min = map(int, sleep_start_str.split(':'))
-                        e_hr, e_min = map(int, sleep_end_str.split(':'))
-                        start_t = time(s_hr, s_min)
-                        end_t = time(e_hr, e_min)
-                        if start_t <= end_t:
-                            is_sleeping = start_t <= current_time <= end_t
-                        else:
-                            is_sleeping = current_time >= start_t or current_time <= end_t
-                    except Exception as e:
-                        logger.error(f"解析休眠時間錯誤: {e}")
-                        is_sleeping = False
-
                     mssql_rows = [
                         {
                             "dev_id": device.android_id,
@@ -1048,9 +1011,9 @@ async def device_websocket(
                         for r in history_rows if r["lat"] and r["lng"]
                     ]
 
-                    if settings.IS_DEV:
-                        logger.debug(f"[dev] 跳過 MSSQL 寫入 (history batch) | {android_id}")
-                    elif not is_sleeping and mssql_rows:
+                    if not settings.IS_PROD:
+                        logger.debug(f"[non-prod:{settings.ENV}] 跳過 MSSQL 寫入 (history batch) | {android_id}")
+                    elif mssql_rows and is_mssql_sync_allowed_now(db):
                         mssql_db = next(get_mssql_db())
                         if mssql_db:
                             try:
@@ -1497,6 +1460,9 @@ async def send_admin_command(
 ):
     """管理員後台發送指令給 MDM，並寫入 Command History"""
     
+    if not settings.IS_PROD:
+        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
+
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -1631,6 +1597,9 @@ async def get_device_command_result(
     "offline_failed"; rows added later carry the actual reply payload under
     `result_data`. Returns an empty list until the device replies.
     """
+    if not settings.IS_PROD:
+        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
+
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -1696,6 +1665,9 @@ async def get_device_command_history(
     token_payload: dict = Depends(verify_token),
 ):
     """[Web Panel] 查詢指定設備的指令執行歷史與待派送/待 ACK 佇列"""
+    if not settings.IS_PROD:
+        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
+
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -2167,6 +2139,9 @@ async def get_dashboard_app_version_distribution(
 
 @router.get("/admin/devices/{android_id}/installed-apps")
 async def get_device_installed_apps(android_id: str, db: Session = Depends(get_db), token: dict = Depends(verify_token)):
+    if not settings.IS_PROD:
+        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
+
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -2190,6 +2165,9 @@ async def get_device_location_history(
 ):
     """不帶 date：最新 limit 筆；帶 date=YYYY-MM-DD：該日全部軌跡 (上限 1000 筆)，由早到晚。
     時間以 gps_time (實際定位時刻) 為準，沒有才用 created_at，補送的離線點才會落在正確日期。"""
+    if not settings.IS_PROD:
+        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
+
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -2244,6 +2222,9 @@ async def get_device_battery_history(
     token: dict = Depends(verify_token)
 ):
     """[V2 Web Panel] 取得設備電量走勢資料（包含離線補送點與當時 Wi-Fi SSID）"""
+    if not settings.IS_PROD:
+        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
+
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -2310,6 +2291,9 @@ async def get_mssql_location_history(
 ):
     """[V2 Web Panel] 從 MSSQL 取得指定日期的 GPS 軌跡"""
     
+    if not settings.IS_PROD:
+        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
+
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -2417,6 +2401,9 @@ async def get_device_app_config(
 
     """[Web Panel] 取得指定設備的指定 App 設定 (附 updated_at 供同步 badge 顯示)"""
 
+    if not settings.IS_PROD:
+        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
+
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -2443,6 +2430,9 @@ async def update_device_app_config(
 ):
     """[Web Panel] 修改設定並推播給線上設備"""
     
+    if not settings.IS_PROD:
+        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
+
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -3152,6 +3142,9 @@ async def get_device_indoor_history(
     token: dict = Depends(verify_token),
 ):
     """[V2 Web Panel] 取得裝置室內定位彙總、最近一次掃描到的周邊 AP 與歷史紀錄"""
+    if not settings.IS_PROD:
+        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
+
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
