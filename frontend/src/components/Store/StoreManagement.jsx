@@ -223,7 +223,9 @@ const fetchApps = async () => {
       setVersionFormData(prev => ({
         ...prev,
         file,
-        version_code: parsed.versionCode != null ? String(parsed.versionCode) : prev.version_code,
+        version_code: (parsed.versionCode !== null && parsed.versionCode !== undefined)
+          ? String(parsed.versionCode)
+          : prev.version_code,
         version_name: parsed.versionName ? String(parsed.versionName) : prev.version_name,
       }));
     } catch (err) {

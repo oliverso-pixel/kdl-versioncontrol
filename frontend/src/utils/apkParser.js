@@ -1,3 +1,4 @@
+/* global DecompressionStream */
 // Pure-browser APK AndroidManifest.xml parser (ZIP Central Directory + AXML binary XML).
 // Falls back cleanly via thrown error if browser lacks DecompressionStream('deflate-raw').
 

@@ -1,12 +1,12 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Battery, Wifi, WifiOff, RefreshCw, MapPin, Calendar, Clock, Zap } from 'lucide-react';
+import api from '../../services/api';
 
 const CHARGING_TYPE_LABELS = {
   ac: 'AC 充電',
   usb: 'USB 充電',
   wireless: '無線充電',
 };
-import api from '../../services/api';
 
 const RANGE_OPTIONS = [
   { key: '24h', label: '近 24 小時', hours: 24 },
