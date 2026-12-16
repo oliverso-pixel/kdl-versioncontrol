@@ -148,6 +148,17 @@ try:
                 conn.commit()
                 logger.info(f"✅ Added column device_location_history.{col_name}")
 
+        # 即時充電狀態欄位：devices + device_location_history
+        for tbl_name in ("devices", "device_location_history"):
+            for col_name, col_def in (
+                ("is_charging", "TINYINT(1) NULL"),
+                ("charging_type", "VARCHAR(20) NULL"),
+            ):
+                if not conn.execute(text(f"SHOW COLUMNS FROM {tbl_name} LIKE '{col_name}'")).first():
+                    conn.execute(text(f"ALTER TABLE {tbl_name} ADD COLUMN {col_name} {col_def}"))
+                    conn.commit()
+                    logger.info(f"✅ Added column {tbl_name}.{col_name}")
+
         if not conn.execute(text("SHOW COLUMNS FROM admin_users LIKE 'display_name'")).first():
             conn.execute(text("ALTER TABLE admin_users ADD COLUMN display_name VARCHAR(100) NULL AFTER username"))
             conn.commit()

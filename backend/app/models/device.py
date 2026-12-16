@@ -28,6 +28,8 @@ class Device(Base):
 
     is_online = Column(Boolean, default=False)
     battery_level = Column(Integer, nullable=True)
+    is_charging = Column(Boolean, nullable=True)
+    charging_type = Column(String(20), nullable=True)
     latitude = Column(Numeric(10, 8), nullable=True)
     longitude = Column(Numeric(11, 8), nullable=True)
 

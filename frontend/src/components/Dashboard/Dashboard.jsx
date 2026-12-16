@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Package, Smartphone, Activity, BatteryWarning, Building2,
   RefreshCw, Wifi, ArrowRight, CheckCircle2, WifiOff, Layers, Search, X, ExternalLink,
-  ChevronLeft, ChevronRight
+  ChevronLeft, ChevronRight, Zap
 } from 'lucide-react';
 import api from '../../services/api';
 
@@ -715,9 +715,14 @@ const Dashboard = ({ onNavigate }) => {
                       </div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
-                      <span className={`px-2 py-0.5 rounded-full text-xs font-bold ${
-                        isLow ? 'bg-rose-100 text-rose-700' : 'bg-slate-100 text-slate-700'
-                      }`}>
+                      <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold ${
+                        d.is_charging
+                          ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                          : isLow
+                            ? 'bg-rose-100 text-rose-700'
+                            : 'bg-slate-100 text-slate-700'
+                      }`} title={d.is_charging ? '充電中' : undefined}>
+                        {d.is_charging && <Zap className="w-3 h-3 text-amber-500 fill-amber-400" />}
                         {d.battery_level !== null && d.battery_level !== undefined ? `${d.battery_level}%` : '-'}
                       </span>
                       <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold ${
@@ -876,11 +881,14 @@ const Dashboard = ({ onNavigate }) => {
                             }`}>
                               {d.is_online ? '線上' : '離線'}
                             </span>
-                            <span className={`font-semibold ${
-                              d.battery_level !== null && d.battery_level !== undefined && d.battery_level <= 20
-                                ? 'text-rose-600'
-                                : 'text-slate-700'
-                            }`}>
+                            <span className={`inline-flex items-center gap-1 font-semibold ${
+                              d.is_charging
+                                ? 'text-amber-700'
+                                : d.battery_level !== null && d.battery_level !== undefined && d.battery_level <= 20
+                                  ? 'text-rose-600'
+                                  : 'text-slate-700'
+                            }`} title={d.is_charging ? '充電中' : undefined}>
+                              {d.is_charging && <Zap className="w-3 h-3 text-amber-500 fill-amber-400" />}
                               {d.battery_level !== null && d.battery_level !== undefined ? `${d.battery_level}%` : '—'}
                             </span>
                           </div>

@@ -185,6 +185,8 @@ class DeviceWSManager:
         self.current_wifi: Dict[str, Optional[str]] = {}
         # 最新 Wi-Fi BSSID / AP 掃描快照（供前端「室內定位」即時顯示與自動探索未標記 AP）
         self.latest_wifi_scan: Dict[str, dict] = {}
+        # 最新即時充電狀態快照（電源插拔事件會即時寫入）
+        self.charging_status: Dict[str, dict] = {}
 
     async def connect(self, websocket: WebSocket, android_id: str, db: Session):
         await websocket.accept()
@@ -279,6 +281,45 @@ def _safe_float(val: Any) -> Optional[float]:
         return float(val)
     except (TypeError, ValueError):
         return None
+
+
+def _normalize_charging(
+    raw_is_charging: Any,
+    raw_charging_type: Any,
+    raw_battery_status: Any = None,
+) -> tuple[Optional[bool], Optional[str], Optional[str]]:
+    is_charging: Optional[bool]
+    if isinstance(raw_is_charging, bool):
+        is_charging = raw_is_charging
+    elif isinstance(raw_is_charging, (int, float)):
+        is_charging = bool(raw_is_charging)
+    elif isinstance(raw_is_charging, str):
+        low = raw_is_charging.strip().lower()
+        if low in ("true", "1", "yes"):
+            is_charging = True
+        elif low in ("false", "0", "no"):
+            is_charging = False
+        else:
+            is_charging = None
+    else:
+        is_charging = None
+
+    charging_type: Optional[str] = None
+    if isinstance(raw_charging_type, str):
+        ct = raw_charging_type.strip().lower()
+        if ct in ("ac", "usb", "wireless", "none"):
+            charging_type = ct
+
+    battery_status: Optional[str] = None
+    if isinstance(raw_battery_status, str):
+        bs = raw_battery_status.strip().lower()
+        if bs in ("charging", "full", "discharging", "not_charging", "unknown"):
+            battery_status = bs
+
+    if is_charging is False and charging_type is None:
+        charging_type = "none"
+
+    return is_charging, charging_type, battery_status
 
 
 def _sanitize_wifi_scan_aps(raw_list: Any) -> List[dict]:
@@ -660,6 +701,11 @@ async def device_websocket(
                 satellites = message.get("satellites_used", message.get("Satellites"))
                 conn_status = message.get("connection_status", message.get("Connection_status", "online"))
                 location_source = message.get("location_source")
+                is_charging, charging_type, battery_status = _normalize_charging(
+                    message.get("is_charging"),
+                    message.get("charging_type"),
+                    message.get("battery_status"),
+                )
                 raw_wifi = message.get("wifi_ssid")
                 wifi_ssid = raw_wifi.strip() if isinstance(raw_wifi, str) and raw_wifi.strip() else None
                 wifi_bssid = _normalize_bssid(message.get("wifi_bssid"))
@@ -684,6 +730,10 @@ async def device_websocket(
                     if is_newer_report:
                         if message.get("battery") is not None:
                             device.battery_level = message.get("battery")
+                        if is_charging is not None:
+                            device.is_charging = is_charging
+                        if charging_type is not None:
+                            device.charging_type = charging_type
                         if boot_time is not None:
                             device.boot_time = boot_time
                         # 沒定位 (lat/lng 為 null) 時 GPStime 只是報告時間：保留最後已知位置
@@ -721,10 +771,12 @@ async def device_websocket(
                     ):
                         db.execute(text("""
                             INSERT INTO device_location_history
-                            (device_id, latitude, longitude, battery_level, route, altitude, address, satellites, gps_time, connection_status, wifi_ssid,
+                            (device_id, latitude, longitude, battery_level, is_charging, charging_type,
+                             route, altitude, address, satellites, gps_time, connection_status, wifi_ssid,
                              wifi_bssid, wifi_rssi, wifi_frequency, wifi_scan_json,
                              indoor_building, indoor_floor, indoor_zone, indoor_elevation_m, indoor_x, indoor_y)
-                            VALUES (:d_id, :lat, :lng, :bat, :route, :alt, :addr, :sat, :gps_time, :conn_status, :wifi_ssid,
+                            VALUES (:d_id, :lat, :lng, :bat, :is_charging, :charging_type,
+                             :route, :alt, :addr, :sat, :gps_time, :conn_status, :wifi_ssid,
                              :wifi_bssid, :wifi_rssi, :wifi_frequency, :wifi_scan_json,
                              :indoor_building, :indoor_floor, :indoor_zone, :indoor_elevation_m, :indoor_x, :indoor_y)
                         """), {
@@ -732,6 +784,8 @@ async def device_websocket(
                             "lat": message.get("lat"),
                             "lng": message.get("lng"),
                             "bat": message.get("battery"),
+                            "is_charging": 1 if is_charging is True else (0 if is_charging is False else None),
+                            "charging_type": charging_type,
                             "route": route,
                             "alt": altitude,
                             "addr": address,
@@ -802,12 +856,54 @@ async def device_websocket(
                         "scan_aps": wifi_scan_aps,
                         "updated_at": hkt_naive_to_iso(hkt_naive_now()),
                     }
-
+                if is_charging is not None:
+                    ws_manager.charging_status[android_id] = {
+                        "is_charging": is_charging,
+                        "charging_type": charging_type,
+                        "battery_status": battery_status,
+                        "battery": _safe_int(message.get("battery")),
+                        "updated_at": hkt_naive_to_iso(hkt_naive_now()),
+                    }
 
                 await websocket.send_json({
                     "type": "status_update_ack",
                     "status": "success",
                     "updated_at": get_hkt_now().isoformat()
+                })
+
+            elif message.get("type") == "charging_status_update":
+                is_charging, charging_type, battery_status = _normalize_charging(
+                    message.get("is_charging"),
+                    message.get("charging_type"),
+                    message.get("battery_status"),
+                )
+                bat_level = _safe_int(message.get("battery"))
+                if bat_level is not None and not (0 <= bat_level <= 100):
+                    bat_level = None
+
+                def _persist_charging_sync() -> None:
+                    if is_charging is not None:
+                        device.is_charging = is_charging
+                    if charging_type is not None:
+                        device.charging_type = charging_type
+                    if bat_level is not None:
+                        device.battery_level = bat_level
+                    device.last_check_time = get_hkt_now()
+                    db.commit()
+
+                await run_in_threadpool(_persist_charging_sync)
+                if is_charging is not None:
+                    ws_manager.charging_status[android_id] = {
+                        "is_charging": is_charging,
+                        "charging_type": charging_type,
+                        "battery_status": battery_status,
+                        "battery": bat_level if bat_level is not None else device.battery_level,
+                        "updated_at": hkt_naive_to_iso(hkt_naive_now()),
+                    }
+                await websocket.send_json({
+                    "type": "charging_status_ack",
+                    "status": "success",
+                    "updated_at": get_hkt_now().isoformat(),
                 })
 
             # 處理批次補送 (離線後上線時一次送多筆)
@@ -877,11 +973,18 @@ async def device_websocket(
                     item_freq = _safe_int(it.get("wifi_frequency"))
                     item_scan_aps = _sanitize_wifi_scan_aps(it.get("wifi_scan_aps"))
                     item_scan_json = json.dumps(item_scan_aps, ensure_ascii=False) if item_scan_aps else None
+                    item_charging, item_charging_type, _ = _normalize_charging(
+                        it.get("is_charging"),
+                        it.get("charging_type"),
+                        it.get("battery_status"),
+                    )
 
                     parsed_items.append({
                         "gps_time": gt,
                         "boot_time": bt,
                         "battery": it.get("battery"),
+                        "is_charging": item_charging,
+                        "charging_type": item_charging_type,
                         "lat": it.get("lat"),
                         "lng": it.get("lng"),
                         "route": it.get("route", it.get("Route")),
@@ -927,6 +1030,10 @@ async def device_websocket(
                     if not device.gps_time or latest["gps_time"] > device.gps_time:
                         if latest["battery"] is not None:
                             device.battery_level = latest["battery"]
+                        if latest.get("is_charging") is not None:
+                            device.is_charging = latest["is_charging"]
+                        if latest.get("charging_type") is not None:
+                            device.charging_type = latest["charging_type"]
                         if latest["boot_time"] is not None:
                             device.boot_time = latest["boot_time"]
                     if latest_fix is not None and (not device.gps_time or latest_fix["gps_time"] > device.gps_time):
@@ -961,6 +1068,8 @@ async def device_websocket(
                             "lat": p["lat"],
                             "lng": p["lng"],
                             "bat": p["battery"],
+                            "is_charging": 1 if p.get("is_charging") is True else (0 if p.get("is_charging") is False else None),
+                            "charging_type": p.get("charging_type"),
                             "route": p["route"],
                             "alt": p["altitude"],
                             "addr": (latest_address if p is latest_fix else p["client_address"]),
@@ -989,10 +1098,12 @@ async def device_websocket(
                     if history_rows:
                         db.execute(text("""
                             INSERT INTO device_location_history
-                            (device_id, latitude, longitude, battery_level, route, altitude, address, satellites, gps_time, connection_status, wifi_ssid,
+                            (device_id, latitude, longitude, battery_level, is_charging, charging_type,
+                             route, altitude, address, satellites, gps_time, connection_status, wifi_ssid,
                              wifi_bssid, wifi_rssi, wifi_frequency, wifi_scan_json,
                              indoor_building, indoor_floor, indoor_zone, indoor_elevation_m, indoor_x, indoor_y)
-                            VALUES (:d_id, :lat, :lng, :bat, :route, :alt, :addr, :sat, :gps_time, :conn_status, :wifi_ssid,
+                            VALUES (:d_id, :lat, :lng, :bat, :is_charging, :charging_type,
+                             :route, :alt, :addr, :sat, :gps_time, :conn_status, :wifi_ssid,
                              :wifi_bssid, :wifi_rssi, :wifi_frequency, :wifi_scan_json,
                              :indoor_building, :indoor_floor, :indoor_zone, :indoor_elevation_m, :indoor_x, :indoor_y)
                         """), history_rows)
@@ -2255,7 +2366,7 @@ async def get_device_battery_history(
     if target_date is not None:
         day_start = datetime.combine(target_date, time.min)
         query = text("""
-            SELECT battery_level, connection_status, wifi_ssid, latitude, longitude,
+            SELECT battery_level, is_charging, charging_type, connection_status, wifi_ssid, latitude, longitude,
                    COALESCE(gps_time, created_at) AS point_time
             FROM device_location_history
             WHERE device_id = :d_id
@@ -2274,7 +2385,7 @@ async def get_device_battery_history(
     else:
         cutoff = hkt_naive_now() - timedelta(hours=hours)
         query = text("""
-            SELECT battery_level, connection_status, wifi_ssid, latitude, longitude,
+            SELECT battery_level, is_charging, charging_type, connection_status, wifi_ssid, latitude, longitude,
                    COALESCE(gps_time, created_at) AS point_time
             FROM device_location_history
             WHERE device_id = :d_id
@@ -2286,15 +2397,20 @@ async def get_device_battery_history(
         params = {"d_id": device.id, "cutoff": cutoff, "limit": limit}
 
     rows = db.execute(query, params).fetchall()
+    live_chg = ws_manager.charging_status.get(device.android_id) or {}
     return {
         "android_id": device.android_id,
         "is_online": bool(device.is_online),
-        "battery_level": device.battery_level,
+        "battery_level": live_chg.get("battery") if live_chg.get("battery") is not None else device.battery_level,
+        "is_charging": live_chg.get("is_charging") if "is_charging" in live_chg else (bool(device.is_charging) if device.is_charging is not None else None),
+        "charging_type": live_chg.get("charging_type") if live_chg.get("charging_type") is not None else device.charging_type,
         "current_wifi": ws_manager.current_wifi.get(device.android_id),
         "points": [
             {
                 "time": row.point_time.isoformat() if row.point_time else None,
                 "battery": int(row.battery_level),
+                "is_charging": bool(row.is_charging) if row.is_charging is not None else None,
+                "charging_type": row.charging_type,
                 "connection_status": row.connection_status or "online",
                 "wifi_ssid": row.wifi_ssid,
                 "has_location": bool(row.latitude is not None and row.longitude is not None),
@@ -2375,6 +2491,18 @@ async def get_all_devices_v2(
     for d in devices:
         dept = dept_map.get(d.department_code) if d.department_code else None
         assigned_user = user_map.get(d.assigned_user_id) if d.assigned_user_id else None
+        live_chg = ws_manager.charging_status.get(d.android_id) or {}
+        resolved_battery = live_chg.get("battery") if live_chg.get("battery") is not None else d.battery_level
+        resolved_charging = (
+            live_chg.get("is_charging")
+            if "is_charging" in live_chg
+            else (bool(d.is_charging) if d.is_charging is not None else None)
+        )
+        resolved_charging_type = (
+            live_chg.get("charging_type")
+            if live_chg.get("charging_type") is not None
+            else d.charging_type
+        )
         result.append({
             "id": d.id,
             "android_id": d.android_id,
@@ -2385,7 +2513,10 @@ async def get_all_devices_v2(
             "device_brand": _extract_device_brand(d),
             "device_api_key": d.device_api_key,
             "is_online": bool(d.is_online),
-            "battery_level": d.battery_level,
+            "battery_level": resolved_battery,
+            "is_charging": resolved_charging,
+            "charging_type": resolved_charging_type,
+            "battery_status": live_chg.get("battery_status"),
             "latitude": float(d.latitude) if d.latitude else None,
             "longitude": float(d.longitude) if d.longitude else None,
             "is_active": bool(d.is_active),

@@ -1,6 +1,6 @@
 // frontend/src/components/Devices/DeviceMonitoring.jsx
 import React, { useState, useEffect, useRef } from 'react';
-import { Search, Smartphone, Battery, MapPin, Key, Cpu, RotateCcw, RefreshCw, DownloadCloud, Settings as SettingsIcon, History, Volume2, VolumeX, Edit, ShieldOff, Shield, Trash2, Power, Navigation, Clock, Lock, Wifi, Database, Building2, TrendingUp, User, Layers, Tag } from 'lucide-react';
+import { Search, Smartphone, Battery, MapPin, Key, Cpu, RotateCcw, RefreshCw, DownloadCloud, Settings as SettingsIcon, History, Volume2, VolumeX, Edit, ShieldOff, Shield, Trash2, Power, Navigation, Clock, Lock, Wifi, Database, Building2, TrendingUp, User, Layers, Tag, Zap, ShieldCheck, Store, Ban, Plus, X } from 'lucide-react';
 import api from '../../services/api';
 import AuthUser from '../../models/AuthUser';
 import DatePicker from "react-datepicker";
@@ -18,6 +18,20 @@ const LOCATION_SOURCE_LABELS = {
   network: '網路',
   passive: '被動',
 };
+
+const CHARGING_TYPE_LABELS = {
+  ac: 'AC 充電',
+  usb: 'USB 充電',
+  wireless: '無線充電',
+};
+
+const COMMON_POLICY_PACKAGES = [
+  { pkg: 'com.google.android.youtube', label: 'YouTube' },
+  { pkg: 'com.facebook.katana', label: 'Facebook' },
+  { pkg: 'com.instagram.android', label: 'Instagram' },
+  { pkg: 'com.zhiliaoapp.musically', label: 'TikTok' },
+  { pkg: 'com.android.chrome', label: 'Chrome' },
+];
 
 // MDMApp Domain 預設環境 (與 MDMApp/.../data/PrefsManager.kt 的 PRO_* / DEV_* 對齊)
 const MDM_APP_ID = 'com.kowloondairy.mdmapp';
@@ -75,6 +89,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
   // this moves ahead of `currentConfigUpdatedAt` and we offer a reload.
   const [currentConfigUpdatedAt, setCurrentConfigUpdatedAt] = useState(null);
   const [pendingUpdatedAt, setPendingUpdatedAt] = useState(null);
+  const [newPkgInput, setNewPkgInput] = useState('');
 
   // Modal 狀態
   const [selectedDevice, setSelectedDevice] = useState(null);
@@ -158,7 +173,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
     fetchDepartments();
     fetchAssignableUsers();
     fetchWifiProfiles();
-    const interval = setInterval(fetchDevices, 10000);
+    const interval = setInterval(fetchDevices, 5000);
     return () => clearInterval(interval);
   }, []);
 
@@ -263,6 +278,37 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
     }, 5_000);
     return () => clearInterval(id);
   }, [editingConfigAppId, selectedDevice]);
+
+  const parseConfigJson = () => {
+    try {
+      const parsed = JSON.parse(currentConfigText);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    } catch (_) { /* fallback */ }
+    return {};
+  };
+
+  const patchConfigJson = (patchObj) => {
+    const base = parseConfigJson();
+    const merged = { ...base, ...patchObj };
+    setCurrentConfigText(JSON.stringify(merged, null, 2));
+  };
+
+  const addPolicyPackage = (listKey, pkgName) => {
+    const cleaned = (pkgName || '').trim();
+    if (!cleaned) return;
+    const cfg = parseConfigJson();
+    const existing = Array.isArray(cfg[listKey]) ? cfg[listKey] : [];
+    if (!existing.includes(cleaned)) {
+      patchConfigJson({ [listKey]: [...existing, cleaned] });
+    }
+    setNewPkgInput('');
+  };
+
+  const removePolicyPackage = (listKey, pkgName) => {
+    const cfg = parseConfigJson();
+    const existing = Array.isArray(cfg[listKey]) ? cfg[listKey] : [];
+    patchConfigJson({ [listKey]: existing.filter((p) => p !== pkgName) });
+  };
 
   // 把 Domain 預設值注入目前編輯中的 JSON（只覆蓋 api_domain / ws_domain，其餘欄位保留）
   const applyDomainPreset = (presetKey) => {
@@ -1095,15 +1141,28 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
               <button
                 type="button"
                 onClick={() => openDeviceDetails(device, 'battery')}
-                title="檢視電量走勢圖與離線 Wi-Fi 紀錄"
+                title={
+                  device.is_charging
+                    ? `${CHARGING_TYPE_LABELS[device.charging_type] || '充電中'} · 點擊檢視電量走勢圖與離線 Wi-Fi 紀錄`
+                    : '檢視電量走勢圖與離線 Wi-Fi 紀錄'
+                }
                 className={`inline-flex items-center gap-1 font-semibold px-2 py-0.5 rounded-full border transition hover:opacity-80 ${
-                  device.battery_level !== null && device.battery_level !== undefined && device.battery_level <= 20
-                    ? 'text-rose-700 bg-rose-50 border-rose-200'
-                    : 'text-emerald-700 bg-emerald-50 border-emerald-200'
+                  device.is_charging
+                    ? 'text-amber-800 bg-amber-50 border-amber-300'
+                    : device.battery_level !== null && device.battery_level !== undefined && device.battery_level <= 20
+                      ? 'text-rose-700 bg-rose-50 border-rose-200'
+                      : 'text-emerald-700 bg-emerald-50 border-emerald-200'
                 }`}
               >
-                <Battery className="w-3.5 h-3.5" />
+                {device.is_charging
+                  ? <Zap className="w-3.5 h-3.5 text-amber-500 fill-amber-400 animate-pulse" />
+                  : <Battery className="w-3.5 h-3.5" />}
                 {device.battery_level !== null && device.battery_level !== undefined ? `${device.battery_level}%` : '-'}
+                {device.is_charging && (
+                  <span className="text-[10px] font-bold">
+                    {device.charging_type === 'ac' ? 'AC' : device.charging_type === 'usb' ? 'USB' : device.charging_type === 'wireless' ? '無線' : '充電'}
+                  </span>
+                )}
                 <TrendingUp className="w-3 h-3 opacity-70" />
               </button>
               <span className="inline-flex items-center gap-1 text-gray-600 min-w-0" title="目前連著的 Wi-Fi（最多延遲 5 分鐘）">
@@ -1340,15 +1399,37 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                 <span className={`w-2.5 h-2.5 rounded-full ${isOnline ? 'bg-emerald-500' : 'bg-slate-300'}`} />
               </div>
 
-              <div className="bg-white px-3.5 py-2.5 rounded-xl border border-slate-200/80 flex items-center justify-between">
-                <div>
-                  <p className="text-[11px] text-slate-500 font-medium">設備電量</p>
-                  <p className={`text-sm font-bold mt-0.5 ${(selectedDevice.battery_level ?? 100) > 20 ? 'text-slate-900' : 'text-red-600'}`}>
-                    {selectedDevice.battery_level ?? '-'}%
-                  </p>
-                </div>
-                <Battery className={`w-5 h-5 ${(selectedDevice.battery_level ?? 100) > 20 ? 'text-emerald-500' : 'text-red-500'}`} />
-              </div>
+              {(() => {
+                const liveBat = liveDevice?.battery_level ?? selectedDevice.battery_level;
+                const liveChg = liveDevice?.is_charging ?? selectedDevice.is_charging;
+                const liveChgType = liveDevice?.charging_type ?? selectedDevice.charging_type;
+                return (
+                  <div className="bg-white px-3.5 py-2.5 rounded-xl border border-slate-200/80 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-[11px] text-slate-500 font-medium">設備電量</p>
+                      <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                        <span className={`text-sm font-bold ${(liveBat ?? 100) > 20 ? 'text-slate-900' : 'text-red-600'}`}>
+                          {liveBat ?? '-'}%
+                        </span>
+                        {liveChg === true && (
+                          <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200">
+                            <Zap className="w-3 h-3 text-amber-500 fill-amber-400 animate-pulse" />
+                            {CHARGING_TYPE_LABELS[liveChgType] || '充電中'}
+                          </span>
+                        )}
+                        {liveChg === false && (
+                          <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-500">
+                            未充電
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {liveChg
+                      ? <Zap className="w-5 h-5 text-amber-500 fill-amber-400 shrink-0" />
+                      : <Battery className={`w-5 h-5 shrink-0 ${(liveBat ?? 100) > 20 ? 'text-emerald-500' : 'text-red-500'}`} />}
+                  </div>
+                );
+              })()}
 
               <div className="bg-white px-3.5 py-2.5 rounded-xl border border-slate-200/80 flex items-center justify-between gap-2">
                 <div className="min-w-0">
@@ -1794,36 +1875,234 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                                 </div>
                               )}
 
-                              {/* MDMApp 專用：Pro / Dev Domain 快捷鈕 */}
+                              {/* MDMApp 專用：Pro / Dev Domain 快捷鈕 + 視覺化政策設定 */}
                               {app.app_id === MDM_APP_ID && (() => {
                                 const active = currentDomainPreset();
+                                const cfg = parseConfigJson();
+                                const policyMode = ['blacklist', 'whitelist'].includes((cfg.app_policy_mode || '').toLowerCase())
+                                  ? cfg.app_policy_mode.toLowerCase()
+                                  : 'none';
+                                const policyAction = (cfg.app_policy_action || '').toLowerCase() === 'uninstall' ? 'uninstall' : 'hide';
+                                const activeListKey = policyMode === 'whitelist' ? 'app_whitelist' : 'app_blacklist';
+                                const pkgList = Array.isArray(cfg[activeListKey]) ? cfg[activeListKey] : [];
+
                                 const base = "text-xs px-3 py-1 rounded-full border transition";
                                 const activeCls = "bg-indigo-600 text-white border-indigo-600";
                                 const idleCls = "bg-white text-slate-700 border-slate-300 hover:bg-slate-50";
+
+                                const boolToggles = [
+                                  { key: 'allow_status_bar', label: '允許狀態列下拉', defaultVal: false },
+                                  { key: 'allow_wifi_config', label: '允許修改 Wi-Fi 設定', defaultVal: false },
+                                  { key: 'allow_mobile_config', label: '允許修改行動網路', defaultVal: false },
+                                  { key: 'gps_enabled', label: 'GPS 定位啟用', defaultVal: true },
+                                  { key: 'allow_change_date_time', label: '允許更改日期與時間（含 MDMApp 內修改）', defaultVal: false },
+                                  { key: 'google_play_protect_enabled', label: 'Google Play Protect 防護開關', defaultVal: true },
+                                ];
+
                                 return (
-                                  <div className="flex flex-wrap items-center gap-2 mb-2">
-                                    <span className="text-xs text-slate-500">環境：</span>
-                                    <button
-                                      type="button"
-                                      onClick={() => applyDomainPreset('pro')}
-                                      className={`${base} ${active === 'pro' ? activeCls : idleCls}`}
-                                      title={`${DOMAIN_PRESETS.pro.api_domain} / ${DOMAIN_PRESETS.pro.ws_domain}`}
-                                    >
-                                      Pro（正式）
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => applyDomainPreset('dev')}
-                                      className={`${base} ${active === 'dev' ? activeCls : idleCls}`}
-                                      title={`${DOMAIN_PRESETS.dev.api_domain} / ${DOMAIN_PRESETS.dev.ws_domain}`}
-                                    >
-                                      Dev（開發）
-                                    </button>
-                                    {active === null && (
-                                      <span className="text-[11px] text-amber-600 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
-                                        自訂 Domain
-                                      </span>
-                                    )}
+                                  <div className="space-y-3 mb-3">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span className="text-xs text-slate-500">環境：</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => applyDomainPreset('pro')}
+                                        className={`${base} ${active === 'pro' ? activeCls : idleCls}`}
+                                        title={`${DOMAIN_PRESETS.pro.api_domain} / ${DOMAIN_PRESETS.pro.ws_domain}`}
+                                      >
+                                        Pro（正式）
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => applyDomainPreset('dev')}
+                                        className={`${base} ${active === 'dev' ? activeCls : idleCls}`}
+                                        title={`${DOMAIN_PRESETS.dev.api_domain} / ${DOMAIN_PRESETS.dev.ws_domain}`}
+                                      >
+                                        Dev（開發）
+                                      </button>
+                                      {active === null && (
+                                        <span className="text-[11px] text-amber-600 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
+                                          自訂 Domain
+                                        </span>
+                                      )}
+                                    </div>
+
+                                    {/* 系統權限與安全開關 */}
+                                    <div className="bg-white rounded-xl border border-slate-200 p-3 space-y-2.5">
+                                      <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                                        <ShieldCheck className="w-4 h-4 text-indigo-600" />
+                                        系統控制與安全設定
+                                      </div>
+                                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                        {boolToggles.map((item) => {
+                                          const checked = typeof cfg[item.key] === 'boolean' ? cfg[item.key] : item.defaultVal;
+                                          return (
+                                            <label
+                                              key={item.key}
+                                              className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-slate-100/70 cursor-pointer text-xs"
+                                            >
+                                              <span className="text-slate-700 font-medium">{item.label}</span>
+                                              <input
+                                                type="checkbox"
+                                                checked={checked}
+                                                onChange={(e) => patchConfigJson({ [item.key]: e.target.checked })}
+                                                className="h-4 w-4 accent-indigo-600 rounded"
+                                              />
+                                            </label>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+
+                                    {/* Google Play 商店與應用程式黑/白名單政策 */}
+                                    <div className="bg-white rounded-xl border border-slate-200 p-3 space-y-3">
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                                          <Store className="w-4 h-4 text-emerald-600" />
+                                          Google Play 商店與應用程式管控政策
+                                        </div>
+                                        <label className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer text-xs">
+                                          <input
+                                            type="checkbox"
+                                            checked={Boolean(cfg.hide_play_store)}
+                                            onChange={(e) => patchConfigJson({ hide_play_store: e.target.checked })}
+                                            className="h-3.5 w-3.5 accent-indigo-600 rounded"
+                                          />
+                                          <span className="font-medium text-slate-700">隱藏 Google Play 商店（僅用企業商城）</span>
+                                        </label>
+                                      </div>
+
+                                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                                        <span className="text-slate-500 font-medium">管控模式：</span>
+                                        {[
+                                          { value: 'none', label: '無限制' },
+                                          { value: 'blacklist', label: '黑名單（禁止指定 App）' },
+                                          { value: 'whitelist', label: '白名單（僅核准 App + 企業商城）' },
+                                        ].map((m) => (
+                                          <button
+                                            key={m.value}
+                                            type="button"
+                                            onClick={() => patchConfigJson({ app_policy_mode: m.value })}
+                                            className={`px-3 py-1 rounded-full border font-medium transition ${
+                                              policyMode === m.value ? activeCls : idleCls
+                                            }`}
+                                          >
+                                            {m.label}
+                                          </button>
+                                        ))}
+                                      </div>
+
+                                      {policyMode !== 'none' && (
+                                        <div className="space-y-2.5 pt-2 border-t border-slate-100">
+                                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                                            <span className="text-slate-500 font-medium">違規處置：</span>
+                                            {[
+                                              { value: 'hide', label: '隱藏並停用（不移除資料）' },
+                                              { value: 'uninstall', label: '自動靜默卸載' },
+                                            ].map((act) => (
+                                              <button
+                                                key={act.value}
+                                                type="button"
+                                                onClick={() => patchConfigJson({ app_policy_action: act.value })}
+                                                className={`px-3 py-1 rounded-full border font-medium transition ${
+                                                  policyAction === act.value
+                                                    ? 'bg-rose-600 text-white border-rose-600'
+                                                    : idleCls
+                                                }`}
+                                              >
+                                                {act.label}
+                                              </button>
+                                            ))}
+                                          </div>
+
+                                          <div className="flex flex-wrap gap-2">
+                                            <input
+                                              type="text"
+                                              value={newPkgInput}
+                                              onChange={(e) => setNewPkgInput(e.target.value)}
+                                              onKeyDown={(e) => {
+                                                if (e.key === 'Enter') {
+                                                  e.preventDefault();
+                                                  addPolicyPackage(activeListKey, newPkgInput);
+                                                }
+                                              }}
+                                              placeholder={
+                                                policyMode === 'blacklist'
+                                                  ? '輸入要封鎖的 Package ID（例如 com.google.android.youtube）'
+                                                  : '輸入額外核准的 Package ID（企業商城 App 會自動包含）'
+                                              }
+                                              className="flex-1 min-w-[220px] px-3 py-1.5 text-xs border border-slate-300 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                                            />
+                                            <button
+                                              type="button"
+                                              onClick={() => addPolicyPackage(activeListKey, newPkgInput)}
+                                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-medium"
+                                            >
+                                              <Plus className="w-3.5 h-3.5" /> 新增套件
+                                            </button>
+                                          </div>
+
+                                          {/* 快捷加入按鈕 */}
+                                          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                            <span className="text-slate-500">
+                                              {policyMode === 'blacklist' ? '常用封鎖：' : '快速加入企業商城 App：'}
+                                            </span>
+                                            {(policyMode === 'blacklist'
+                                              ? COMMON_POLICY_PACKAGES
+                                              : storeApps.map((sa) => ({ pkg: sa.app_id, label: sa.name || sa.app_id }))
+                                            ).map((item) => (
+                                              <button
+                                                key={item.pkg}
+                                                type="button"
+                                                onClick={() => addPolicyPackage(activeListKey, item.pkg)}
+                                                className="px-2 py-0.5 rounded-md border border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-200 text-slate-700"
+                                                title={item.pkg}
+                                              >
+                                                + {item.label}
+                                              </button>
+                                            ))}
+                                          </div>
+
+                                          {/* 目前清單 */}
+                                          <div className="flex flex-wrap gap-1.5">
+                                            {pkgList.length === 0 ? (
+                                              <span className="text-[11px] text-slate-400 italic">
+                                                {policyMode === 'blacklist'
+                                                  ? '尚未加入任何黑名單套件'
+                                                  : '尚未額外指定套件（系統程式、MDMApp 及企業商城 App 已自動核准）'}
+                                              </span>
+                                            ) : (
+                                              pkgList.map((pkg) => (
+                                                <span
+                                                  key={pkg}
+                                                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-mono border ${
+                                                    policyMode === 'blacklist'
+                                                      ? 'bg-rose-50 text-rose-800 border-rose-200'
+                                                      : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                                  }`}
+                                                >
+                                                  {policyMode === 'blacklist' && <Ban className="w-3 h-3" />}
+                                                  {pkg}
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => removePolicyPackage(activeListKey, pkg)}
+                                                    className="hover:opacity-70"
+                                                    title="移除"
+                                                  >
+                                                    <X className="w-3 h-3" />
+                                                  </button>
+                                                </span>
+                                              ))
+                                            )}
+                                          </div>
+
+                                          <p className="text-[11px] text-slate-500 bg-slate-50 px-2.5 py-1.5 rounded-lg border border-slate-200/80">
+                                            {policyMode === 'whitelist'
+                                              ? '白名單模式會自動放行系統程式、MDMApp 與所有後台企業商城上架 App，其餘新增第三方 App 會被立即隱藏或卸載；若要限制使用者不得瀏覽 Play 商店，請同時勾選「隱藏 Google Play 商店」。'
+                                              : '黑名單模式會在設定推送及偵測到新安裝時，自動隱藏或卸載黑名單內的 App（系統防護會保留 MDMApp 本身）。'}
+                                          </p>
+                                        </div>
+                                      )}
+                                    </div>
                                   </div>
                                 );
                               })()}

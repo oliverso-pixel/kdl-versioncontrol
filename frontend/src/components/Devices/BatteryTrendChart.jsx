@@ -1,5 +1,11 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Battery, Wifi, WifiOff, RefreshCw, MapPin, Calendar, Clock } from 'lucide-react';
+import { Battery, Wifi, WifiOff, RefreshCw, MapPin, Calendar, Clock, Zap } from 'lucide-react';
+
+const CHARGING_TYPE_LABELS = {
+  ac: 'AC 充電',
+  usb: 'USB 充電',
+  wireless: '無線充電',
+};
 import api from '../../services/api';
 
 const RANGE_OPTIONS = [
@@ -92,6 +98,8 @@ const BatteryTrendChart = ({ androidId, liveDevice }) => {
     );
     return {
       latestBattery: points[points.length - 1].battery,
+      latestIsCharging: liveDevice?.is_charging ?? data?.is_charging ?? points[points.length - 1].is_charging ?? null,
+      latestChargingType: liveDevice?.charging_type ?? data?.charging_type ?? points[points.length - 1].charging_type ?? null,
       minBattery: Math.min(...levels),
       maxBattery: Math.max(...levels),
       offlineWifis: Array.from(wifiSet),
@@ -224,11 +232,19 @@ const BatteryTrendChart = ({ androidId, liveDevice }) => {
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
           <p className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">目前 / 最新電量</p>
-          <div className="mt-2 flex items-center justify-between">
-            <span className={`text-2xl font-bold ${(stats.latestBattery ?? 100) <= 20 ? 'text-rose-600' : 'text-slate-900'}`}>
-              {stats.latestBattery !== null ? `${stats.latestBattery}%` : '—'}
-            </span>
-            <Battery className={`w-5 h-5 ${(stats.latestBattery ?? 100) <= 20 ? 'text-rose-500' : 'text-emerald-500'}`} />
+          <div className="mt-2 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className={`text-2xl font-bold ${(stats.latestBattery ?? 100) <= 20 ? 'text-rose-600' : 'text-slate-900'}`}>
+                {stats.latestBattery !== null ? `${stats.latestBattery}%` : '—'}
+              </span>
+              {stats.latestIsCharging === true && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+                  <Zap className="w-3 h-3 text-amber-500 fill-amber-400" />
+                  {CHARGING_TYPE_LABELS[stats.latestChargingType] || '充電中'}
+                </span>
+              )}
+            </div>
+            <Battery className={`w-5 h-5 ${stats.latestIsCharging ? 'text-amber-500' : (stats.latestBattery ?? 100) <= 20 ? 'text-rose-500' : 'text-emerald-500'}`} />
           </div>
         </div>
 
@@ -304,6 +320,12 @@ const BatteryTrendChart = ({ androidId, liveDevice }) => {
                   }`}>
                     電量 {activeNode.battery}%
                   </span>
+                  {activeNode.is_charging === true && (
+                    <span className="inline-flex items-center gap-1 font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">
+                      <Zap className="w-3 h-3 text-amber-600 fill-amber-400" />
+                      {CHARGING_TYPE_LABELS[activeNode.charging_type] || '充電中'}
+                    </span>
+                  )}
                   <span className={`inline-flex items-center gap-1 font-semibold px-2 py-0.5 rounded-full ${
                     activeNode.isOffline ? 'bg-amber-200/70 text-amber-900' : 'bg-emerald-100 text-emerald-700'
                   }`}>
@@ -444,7 +466,7 @@ const BatteryTrendChart = ({ androidId, liveDevice }) => {
                           strokeWidth="1.5"
                         />
                         <title>
-                          {`${formatTimeShort(n.time)} | ${n.battery}% | 離線點 | Wi-Fi: ${n.wifi_ssid || '無'}`}
+                          {`${formatTimeShort(n.time)} | ${n.battery}%${n.is_charging ? ` (${CHARGING_TYPE_LABELS[n.charging_type] || '充電中'})` : ''} | 離線點 | Wi-Fi: ${n.wifi_ssid || '無'}`}
                         </title>
                       </g>
                     );
@@ -463,7 +485,7 @@ const BatteryTrendChart = ({ androidId, liveDevice }) => {
                       onClick={() => setActiveIndex(n.idx)}
                     >
                       <title>
-                        {`${formatTimeShort(n.time)} | ${n.battery}% | 線上 | Wi-Fi: ${n.wifi_ssid || '無'}`}
+                        {`${formatTimeShort(n.time)} | ${n.battery}%${n.is_charging ? ` (${CHARGING_TYPE_LABELS[n.charging_type] || '充電中'})` : ''} | 線上 | Wi-Fi: ${n.wifi_ssid || '無'}`}
                       </title>
                     </circle>
                   );
