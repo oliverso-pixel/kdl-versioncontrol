@@ -138,6 +138,27 @@ class ApiService {
     return this.request(query);
   }
 
+  async parseAPK(file) {
+    const formData = new FormData();
+    formData.append('file', file);
+    const response = await fetch(`${API_BASE}/api/admin/parse-apk`, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${this.token}`,
+      },
+      body: formData,
+    });
+    if (!response.ok) {
+      let msg = `Parse APK failed (${response.status})`;
+      try {
+        const err = await response.json();
+        if (err.detail) msg = err.detail;
+      } catch (_) {}
+      throw new Error(msg);
+    }
+    return response.json();
+  }
+
   async uploadAPK(formData) {
     try {
       // 將所有參數都放在查詢字符串中
@@ -146,8 +167,14 @@ class ApiService {
       // 必要參數
       queryParams.append('application_id', formData.get('application_id'));
       queryParams.append('branch_id', formData.get('branch_id'));
-      queryParams.append('version_code', formData.get('version_code'));
-      queryParams.append('version_name', formData.get('version_name'));
+      const vc = formData.get('version_code');
+      if (vc !== null && String(vc).trim() !== '') {
+        queryParams.append('version_code', vc);
+      }
+      const vn = formData.get('version_name');
+      if (vn !== null && String(vn).trim() !== '') {
+        queryParams.append('version_name', vn);
+      }
       
       // 額外參數也放在查詢字符串中
       const forceUpdate = formData.get('force_update');

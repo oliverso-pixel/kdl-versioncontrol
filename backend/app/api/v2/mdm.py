@@ -1252,7 +1252,9 @@ async def device_websocket(
                         continue
                     if reported_vc >= latest.version_code:
                         continue
-                    if not latest.force_update:
+                    min_sup = latest.min_supported_version or 0
+                    should_force = bool(latest.force_update) or (min_sup > 0 and reported_vc < min_sup)
+                    if not should_force:
                         continue
 
                     scheduled_at_ms = hkt_naive_to_epoch_ms(latest.scheduled_at)
@@ -1979,6 +1981,7 @@ async def get_store_app_details(
                 "release_notes": latest_version.release_notes,
                 "file_size": latest_version.file_size,
                 "force_update": latest_version.force_update,
+                "min_supported_version": latest_version.min_supported_version or 0,
                 "created_at": latest_version.created_at.isoformat()
             },
             # 歷史版本列表 (不含下載網址，僅供展示)
@@ -1987,6 +1990,7 @@ async def get_store_app_details(
                     "version_code": v.version_code,
                     "version_name": v.version_name,
                     "release_notes": v.release_notes,
+                    "min_supported_version": v.min_supported_version or 0,
                     "created_at": v.created_at.isoformat()
                 } for v in versions
             ]
@@ -2085,6 +2089,7 @@ async def get_admin_store_app_details(
                 "release_notes": latest_version.release_notes,
                 "file_size": latest_version.file_size,
                 "force_update": latest_version.force_update,
+                "min_supported_version": latest_version.min_supported_version or 0,
                 "scheduled_at": hkt_naive_to_iso(latest_version.scheduled_at),
                 "is_scheduled_pending": bool(latest_version.scheduled_at and latest_version.scheduled_at > now_hkt),
                 "apk_hash": latest_version.apk_file_hash,
@@ -2098,6 +2103,7 @@ async def get_admin_store_app_details(
                     "download_url": v.apk_download_url,
                     "release_notes": v.release_notes,
                     "force_update": v.force_update,
+                    "min_supported_version": v.min_supported_version or 0,
                     "scheduled_at": hkt_naive_to_iso(v.scheduled_at),
                     "is_scheduled_pending": bool(v.scheduled_at and v.scheduled_at > now_hkt),
                     "created_at": v.created_at.isoformat()

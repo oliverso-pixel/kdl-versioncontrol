@@ -6,6 +6,8 @@ from typing import List, Optional
 import os
 import json
 import shutil
+import tempfile
+import uuid
 from datetime import datetime, timedelta
 from ..database import get_db
 from ..models import Application, Branch, Version, Device, UpdateLog, AdminUser
@@ -14,6 +16,7 @@ from ..schemas.application import Application as ApplicationSchema, ApplicationC
 from ..schemas.branch import Branch as BranchSchema, BranchCreate, BranchUpdate
 from ..schemas.version import Version as VersionSchema, VersionCreate, VersionUpdate
 from ..schemas.device import Device as DeviceSchema, DeviceCreate, DeviceUpdate, DeviceWithLogs
+from ..core.apk_parser import parse_apk_metadata
 from ..core.security import verify_token, calculate_file_hash
 from ..core.rbac import UserAccess, filter_devices_query, require_device_access, require_permission
 from ..core.system_settings import get_max_file_size_mb
@@ -341,25 +344,50 @@ async def _push_force_update_to_devices(
     branch: Branch,
     version: Version,
 ) -> tuple[int, int]:
-    """對所有裝有此 App 且版本較舊的裝置派送 AC_app_install（線上直推、離線落佇列）。"""
+    """對符合強制更新條件的裝置派送 AC_app_install（線上直推、離線落佇列）。
+    - force_update=True：所有 version_code < new_vc 的裝置（含 NULL）
+    - force_update=False 且 min_supported_version > 0：version_code < min(min_supported_version, new_vc) 的裝置
+    """
+    is_full_force = bool(version.force_update)
+    min_sup = int(version.min_supported_version or 0)
+    if not is_full_force and min_sup <= 0:
+        return 0, 0
+
     force_pushed = 0
     force_queued = 0
     try:
         from .v2.mdm import queue_or_send_command
 
-        target_rows = db.execute(text("""
-            SELECT d.id AS device_id, d.android_id, d.is_online, dia.current_version_code
-            FROM device_installed_apps dia
-            JOIN devices d ON d.id = dia.device_id
-            WHERE dia.application_id = :app_pk
-              AND (dia.branch_id = :branch_id OR dia.branch_id IS NULL)
-              AND (dia.current_version_code IS NULL OR dia.current_version_code < :new_vc)
-              AND d.is_active = 1
-        """), {
-            "app_pk": app.id,
-            "branch_id": branch.id,
-            "new_vc": version.version_code,
-        }).fetchall()
+        if is_full_force:
+            target_rows = db.execute(text("""
+                SELECT d.id AS device_id, d.android_id, d.is_online, dia.current_version_code
+                FROM device_installed_apps dia
+                JOIN devices d ON d.id = dia.device_id
+                WHERE dia.application_id = :app_pk
+                  AND (dia.branch_id = :branch_id OR dia.branch_id IS NULL)
+                  AND (dia.current_version_code IS NULL OR dia.current_version_code < :new_vc)
+                  AND d.is_active = 1
+            """), {
+                "app_pk": app.id,
+                "branch_id": branch.id,
+                "new_vc": version.version_code,
+            }).fetchall()
+        else:
+            threshold = min(min_sup, int(version.version_code))
+            target_rows = db.execute(text("""
+                SELECT d.id AS device_id, d.android_id, d.is_online, dia.current_version_code
+                FROM device_installed_apps dia
+                JOIN devices d ON d.id = dia.device_id
+                WHERE dia.application_id = :app_pk
+                  AND (dia.branch_id = :branch_id OR dia.branch_id IS NULL)
+                  AND dia.current_version_code IS NOT NULL
+                  AND dia.current_version_code < :threshold
+                  AND d.is_active = 1
+            """), {
+                "app_pk": app.id,
+                "branch_id": branch.id,
+                "threshold": threshold,
+            }).fetchall()
 
         now_hkt = get_hkt_now()
         scheduled_at_ms = hkt_naive_to_epoch_ms(version.scheduled_at)
@@ -510,12 +538,62 @@ async def delete_branch(
         }
 
 # Version Management
+@router.post("/parse-apk")
+async def parse_apk_info(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    access: UserAccess = Depends(require_permission("store.manage")),
+):
+    """Parse AndroidManifest.xml inside an uploaded APK to extract package_name, version_code, and version_name."""
+    max_mb = get_max_file_size_mb(db)
+    max_bytes = max_mb * 1024 * 1024
+    if file.size is not None and file.size > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"File too large. Max size: {max_mb} MB"
+        )
+    if not file.filename or not file.filename.lower().endswith(".apk"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only APK files are allowed"
+        )
+
+    written = 0
+    with tempfile.SpooledTemporaryFile(max_size=16 * 1024 * 1024) as tmp:
+        while True:
+            chunk = file.file.read(1024 * 1024)
+            if not chunk:
+                break
+            written += len(chunk)
+            if written > max_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=f"File too large. Max size: {max_mb} MB"
+                )
+            tmp.write(chunk)
+        tmp.seek(0)
+        try:
+            meta = parse_apk_metadata(tmp)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc)
+            ) from exc
+
+    return {
+        "package_name": meta.get("package_name"),
+        "version_code": meta.get("version_code"),
+        "version_name": meta.get("version_name"),
+        "file_size": written,
+    }
+
+
 @router.post("/upload-apk")
 async def upload_apk(
     application_id: int,
     branch_id: int,
-    version_code: int,
-    version_name: str,
+    version_code: Optional[int] = None,
+    version_name: Optional[str] = None,
     force_update: bool = False,
     scheduled_at: Optional[str] = None,
     min_supported_version: int = 0,
@@ -524,9 +602,8 @@ async def upload_apk(
     db: Session = Depends(get_db),
     access: UserAccess = Depends(require_permission("store.manage")),
 ):
-    """Upload APK file and create version"""
-    
-    # Validate file size against dynamic system_settings.general.max_file_size (MB)
+    """Upload APK file and create version (auto-extracts version_code / version_name when omitted and verifies package ID)."""
+
     max_mb = get_max_file_size_mb(db)
     max_bytes = max_mb * 1024 * 1024
     if file.size is not None and file.size > max_bytes:
@@ -534,49 +611,38 @@ async def upload_apk(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail=f"File too large. Max size: {max_mb} MB"
         )
-    
-    # Validate file type
-    if not file.filename.endswith('.apk'):
+
+    if not file.filename or not file.filename.lower().endswith('.apk'):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Only APK files are allowed"
         )
-    
-    # Check for existing version with same version_code
-    existing_version = db.query(Version).filter(
-        and_(
-            Version.application_id == application_id,
-            Version.branch_id == branch_id,
-            Version.version_code == version_code
-        )
-    ).first()
-    
-    if existing_version:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Version with this version code already exists"
-        )
-    
-    # Create directory structure
+
     app = db.query(Application).filter(Application.id == application_id).first()
     branch = db.query(Branch).filter(Branch.id == branch_id).first()
-    
+
     if not app or not branch:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Application or branch not found"
         )
-    
-    # Save file
+
     file_dir = os.path.join(settings.APK_STORAGE_PATH, app.app_id, branch.branch_name)
     ensure_directory_exists(file_dir)
-    
-    file_name = f"{app.app_id}_{branch.branch_name}_v{version_code}.apk"
-    file_path = os.path.join(file_dir, file_name)
-    
+    temp_path = os.path.join(file_dir, f".uploading_{uuid.uuid4().hex}.apk")
+    file_path = ""
+
+    def _cleanup_temp() -> None:
+        for p in (temp_path, file_path):
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
     try:
         written = 0
-        with open(file_path, "wb") as buffer:
+        with open(temp_path, "wb") as buffer:
             while True:
                 chunk = file.file.read(1024 * 1024)
                 if not chunk:
@@ -588,31 +654,64 @@ async def upload_apk(
                         detail=f"File too large. Max size: {max_mb} MB"
                     )
                 buffer.write(chunk)
+
+        try:
+            apk_meta = parse_apk_metadata(temp_path)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc)
+            ) from exc
+
+        apk_pkg = apk_meta.get("package_name")
+        if apk_pkg and apk_pkg != app.app_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"APK Package ID ({apk_pkg}) 與目前應用程式 ({app.app_id}) 不符，請確認未選錯檔案"
+            )
+
+        resolved_version_code = version_code if version_code is not None else apk_meta.get("version_code")
+        resolved_version_name = (version_name or "").strip() or apk_meta.get("version_name")
+        if resolved_version_code is None or not resolved_version_name:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="無法從 APK 取得完整的 Version Code / Version Name，請手動填寫"
+            )
+
+        existing_version = db.query(Version).filter(
+            and_(
+                Version.application_id == application_id,
+                Version.branch_id == branch_id,
+                Version.version_code == resolved_version_code
+            )
+        ).first()
+        if existing_version:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Version with version code {resolved_version_code} already exists"
+            )
+
+        file_name = f"{app.app_id}_{branch.branch_name}_v{resolved_version_code}.apk"
+        file_path = os.path.join(file_dir, file_name)
+        os.replace(temp_path, file_path)
     except HTTPException:
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except OSError:
-                pass
+        _cleanup_temp()
         raise
     except Exception as e:
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except OSError:
-                pass
+        _cleanup_temp()
         logger.error(f"Failed to save file: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to save file"
         )
-    
+
     # Calculate file hash
     file_hash = calculate_file_hash(file_path)
-    
+
     try:
         scheduled_dt = parse_scheduled_at_hkt(scheduled_at) if force_update else None
     except ValueError:
+        _cleanup_temp()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid scheduled_at format (expected ISO-8601)"
@@ -620,13 +719,13 @@ async def upload_apk(
 
     # Create download URL
     download_url = f"/api/download/{app.app_id}/{branch.branch_name}/{file_name}"
-    
+
     # Create version record
     version = Version(
         application_id=application_id,
         branch_id=branch_id,
-        version_code=version_code,
-        version_name=version_name,
+        version_code=resolved_version_code,
+        version_name=resolved_version_name,
         apk_download_url=download_url,
         apk_file_path=file_path,
         apk_file_hash=file_hash,
@@ -636,24 +735,24 @@ async def upload_apk(
         min_supported_version=min_supported_version,
         release_notes=release_notes
     )
-    
+
     db.add(version)
     db.commit()
     db.refresh(version)
-    
-    logger.info(f"Uploaded version {version_name} for {app.app_id}/{branch.branch_name}")
 
-    # 強制更新：對所有裝有此 App 且版本較舊的裝置，立即派送 AC_app_install。
-    # 線上裝置走 WS 直推；離線裝置落 device_pending_commands，下次連線自動補送。
+    logger.info(f"Uploaded version {resolved_version_name} ({resolved_version_code}) for {app.app_id}/{branch.branch_name}")
+
+    # 強制更新（勾選 force_update 或設定最低支援版本門檻 > 0）
     force_pushed = 0
     force_queued = 0
-    if force_update:
+    if force_update or (min_supported_version or 0) > 0:
         force_pushed, force_queued = await _push_force_update_to_devices(db, app, branch, version)
 
     return {
         "message": "APK uploaded successfully",
         "version": version,
         "file_hash": file_hash,
+        "apk_package_name": apk_pkg,
         "scheduled_at": hkt_naive_to_iso(version.scheduled_at),
         "force_update_pushed": force_pushed,
         "force_update_queued": force_queued,
@@ -696,6 +795,7 @@ async def update_version(
         )
 
     prev_force_update = bool(version.force_update)
+    prev_min_supported = int(version.min_supported_version or 0)
 
     if version_data.force_update is not None:
         version.force_update = version_data.force_update
@@ -714,6 +814,7 @@ async def update_version(
     force_pushed = 0
     force_queued = 0
 
+    min_supported_raised = (version.min_supported_version or 0) > prev_min_supported
     if prev_force_update and not version.force_update and app_obj:
         invalidated_pending = _invalidate_pending_install_commands(
             db,
@@ -722,7 +823,7 @@ async def update_version(
             version_codes=[version.version_code],
             download_urls=[version.apk_download_url] if version.apk_download_url else [],
         )
-    elif version.force_update and version_data.push_to_devices and app_obj and branch_obj and version.is_active:
+    elif (version.force_update or min_supported_raised) and (version_data.push_to_devices or min_supported_raised) and app_obj and branch_obj and version.is_active:
         latest_in_branch = db.query(Version).filter(
             and_(
                 Version.application_id == app_obj.id,

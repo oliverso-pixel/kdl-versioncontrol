@@ -3,6 +3,7 @@ import { Package, Plus, ChevronRight, Download, Edit, Trash2, UploadCloud, GitBr
 import api from '../../services/api';
 import AuthUser from '../../models/AuthUser';
 import { API_BASE } from '../../utils/constants';
+import { parseApkInBrowser } from '../../utils/apkParser';
 
 const StoreManagement = () => {
   const authUser = AuthUser.fromStorage();
@@ -45,13 +46,16 @@ const StoreManagement = () => {
     branch_id: '',
     version_code: '',
     version_name: '',
-    min_supported_version: '1',
+    min_supported_version: '0',
     force_update: false,
     release_mode: 'immediate',
     scheduled_at: '',
     release_notes: '',
     file: null
   });
+  const [apkParsing, setApkParsing] = useState(false);
+  const [apkMeta, setApkMeta] = useState(null);
+  const [apkParseError, setApkParseError] = useState('');
 
   // DO QR Code 狀態控管
   const [showQrConfigModal, setShowQrConfigModal] = useState(false);
@@ -183,10 +187,60 @@ const fetchApps = async () => {
   };
 
   // ===================== 版本 (Version / APK) 邏輯 =====================
+  const resetVersionModalState = () => {
+    setVersionFormData({
+      branch_id: '', version_code: '', version_name: '', min_supported_version: '0',
+      force_update: false, release_mode: 'immediate', scheduled_at: '', release_notes: '', file: null
+    });
+    setApkParsing(false);
+    setApkMeta(null);
+    setApkParseError('');
+  };
+
+  const handleApkFileChange = async (file) => {
+    setApkMeta(null);
+    setApkParseError('');
+    setVersionFormData(prev => ({ ...prev, file: file || null }));
+    if (!file) return;
+
+    setApkParsing(true);
+    try {
+      let parsed = null;
+      let source = 'browser';
+      try {
+        parsed = await parseApkInBrowser(file);
+      } catch (_) {
+        const res = await api.parseAPK(file);
+        parsed = {
+          packageName: res.package_name || null,
+          versionCode: res.version_code ?? null,
+          versionName: res.version_name || null,
+        };
+        source = 'server';
+      }
+
+      setApkMeta({ ...parsed, source });
+      setVersionFormData(prev => ({
+        ...prev,
+        file,
+        version_code: parsed.versionCode != null ? String(parsed.versionCode) : prev.version_code,
+        version_name: parsed.versionName ? String(parsed.versionName) : prev.version_name,
+      }));
+    } catch (err) {
+      setApkParseError(err.message || '無法自動解析 APK，請手動填寫 Version Code 與 Version Name');
+    } finally {
+      setApkParsing(false);
+    }
+  };
+
   const handleVersionSubmit = async (e) => {
     e.preventDefault();
     if (!versionFormData.file) {
       alert('請選擇 APK 檔案');
+      return;
+    }
+    if (apkMeta?.packageName && rawApp?.app_id && apkMeta.packageName !== rawApp.app_id) {
+      alert(`APK Package ID (${apkMeta.packageName}) 與目前應用程式 (${rawApp.app_id}) 不符，請重新選擇正確的 APK`);
       return;
     }
     setIsSubmitting(true);
@@ -196,7 +250,7 @@ const fetchApps = async () => {
       formData.append('branch_id', versionFormData.branch_id);
       formData.append('version_code', versionFormData.version_code);
       formData.append('version_name', versionFormData.version_name);
-      formData.append('min_supported_version', versionFormData.min_supported_version);
+      formData.append('min_supported_version', versionFormData.min_supported_version || '0');
       
       if (versionFormData.force_update && versionFormData.release_mode === 'scheduled') {
         if (!versionFormData.scheduled_at) {
@@ -221,20 +275,22 @@ const fetchApps = async () => {
       
       formData.append('file', versionFormData.file);
 
-      await api.uploadAPK(formData);
+      const uploadRes = await api.uploadAPK(formData);
+      const pushed = uploadRes?.force_update_pushed || 0;
+      const queued = uploadRes?.force_update_queued || 0;
+      const pushSummary = (pushed + queued) > 0
+        ? `\n已派送更新：即時推送 ${pushed} 台、離線排程 ${queued} 台`
+        : '';
       alert(
-        versionFormData.force_update && versionFormData.release_mode === 'scheduled'
+        (versionFormData.force_update && versionFormData.release_mode === 'scheduled'
           ? 'APK 已上傳並已向裝置排程定時更新（到達預定時間前不會在商城顯示）'
-          : 'APK 已成功上傳並發布'
+          : 'APK 已成功上傳並發布') + pushSummary
       );
       setShowVersionModal(false);
-      
-      setVersionFormData({
-        branch_id: '', version_code: '', version_name: '', min_supported_version: '1', force_update: false, release_mode: 'immediate', scheduled_at: '', release_notes: '', file: null
-      });
+      resetVersionModalState();
       openAppDetails(rawApp.app_id);
     } catch (err) {
-      alert('APK 上傳失敗');
+      alert('APK 上傳失敗：' + (err.message || '伺服器錯誤'));
     } finally {
       setIsSubmitting(false);
     }
@@ -419,7 +475,7 @@ const fetchApps = async () => {
               <button onClick={() => setShowBranchModal(true)} className="bg-white border border-indigo-600 text-indigo-600 hover:bg-indigo-50 px-4 py-2 rounded-xl flex items-center text-sm font-semibold transition">
                 <GitBranch className="w-4 h-4 mr-2"/> 新增頻道 (Branch)
               </button>
-              <button onClick={() => setShowVersionModal(true)} className="bg-indigo-600 text-white hover:bg-indigo-700 px-4 py-2 rounded-xl flex items-center text-sm font-semibold shadow-sm transition">
+              <button onClick={() => { resetVersionModalState(); setShowVersionModal(true); }} className="bg-indigo-600 text-white hover:bg-indigo-700 px-4 py-2 rounded-xl flex items-center text-sm font-semibold shadow-sm transition">
                 <UploadCloud className="w-4 h-4 mr-2"/> 發布新版本 (APK)
               </button>
             </div>
@@ -459,7 +515,14 @@ const fetchApps = async () => {
                     <span className="inline-block px-3 py-1 bg-blue-100 text-blue-800 rounded-full text-sm font-semibold mb-2">
                       最新版本 {b.latest_version.version_name}
                     </span>
-                    <p className="text-sm text-gray-600">Version Code: {b.latest_version.version_code} | 更新日期: {new Date(b.latest_version.created_at).toLocaleDateString()}</p>
+                    <p className="text-sm text-gray-600">
+                      Version Code: {b.latest_version.version_code} | 更新日期: {new Date(b.latest_version.created_at).toLocaleDateString()}
+                      {Number(b.latest_version.min_supported_version) > 0 && (
+                        <span className="ml-2 inline-block px-2 py-0.5 text-xs font-semibold bg-amber-100 text-amber-800 rounded">
+                          最低支援 v{b.latest_version.min_supported_version}
+                        </span>
+                      )}
+                    </p>
                     {b.latest_version.force_update && <span className="text-xs text-red-600 font-bold mt-1 block">⚠️ 此為強制更新版本</span>}
                     {b.latest_version.scheduled_at && (
                       <span className={`text-xs font-semibold mt-1 inline-block px-2 py-0.5 rounded border ${
@@ -573,7 +636,14 @@ const fetchApps = async () => {
                                   </span>
                                 )}
                               </td>
-                              <td className="px-4 py-2 whitespace-nowrap">{vh.version_code}</td>
+                              <td className="px-4 py-2 whitespace-nowrap">
+                                {vh.version_code}
+                                {Number(vh.min_supported_version) > 0 && (
+                                  <span className="ml-2 px-1.5 py-0.5 text-[11px] font-semibold bg-amber-100 text-amber-800 rounded">
+                                    最低支援 v{vh.min_supported_version}
+                                  </span>
+                                )}
+                              </td>
                               <td className="px-4 py-2 whitespace-nowrap">
                                 {new Date(vh.created_at).toLocaleString()}
                                 {vh.scheduled_at && (
@@ -723,23 +793,54 @@ const fetchApps = async () => {
                     ))}
                   </select>
                 </div>
+                <div>
+                  <label className="block text-sm font-medium text-gray-700">APK 檔案（選檔後自動讀取版本資訊）</label>
+                  <input
+                    required
+                    type="file"
+                    accept=".apk"
+                    className="form-input"
+                    onChange={e => handleApkFileChange(e.target.files[0])}
+                  />
+                  {apkParsing && (
+                    <p className="text-xs text-indigo-600 mt-1">正在解析 APK AndroidManifest.xml…</p>
+                  )}
+                  {apkMeta && !apkParsing && (
+                    <div className={`mt-2 p-2.5 rounded-md border text-xs ${
+                      apkMeta.packageName && rawApp?.app_id && apkMeta.packageName !== rawApp.app_id
+                        ? 'bg-red-50 border-red-300 text-red-800'
+                        : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    }`}>
+                      <div className="font-semibold">
+                        {apkMeta.packageName && rawApp?.app_id && apkMeta.packageName !== rawApp.app_id
+                          ? `⚠️ Package ID 不符：APK 為 ${apkMeta.packageName}，但目前為 ${rawApp.app_id}`
+                          : `✓ 已自動取得 APK 資訊（${apkMeta.source === 'browser' ? '本機即時解析' : '伺服器解析'}）`}
+                      </div>
+                      <div className="mt-0.5 font-mono">
+                        Package: {apkMeta.packageName || '—'} · Code: {apkMeta.versionCode ?? '—'} · Name: {apkMeta.versionName || '—'}
+                      </div>
+                    </div>
+                  )}
+                  {apkParseError && !apkParsing && (
+                    <p className="text-xs text-amber-700 mt-1">{apkParseError}</p>
+                  )}
+                </div>
                 <div className="grid grid-cols-2 gap-4">
                   <div>
                     <label className="block text-sm font-medium text-gray-700">版本代碼 (Version Code)</label>
-                    <input required type="number" className="form-input" value={versionFormData.version_code} onChange={e => setVersionFormData({...versionFormData, version_code: e.target.value})} placeholder="例如: 105"/>
+                    <input required type="number" className="form-input" value={versionFormData.version_code} onChange={e => setVersionFormData({...versionFormData, version_code: e.target.value})} placeholder="選取 APK 自動填入"/>
                   </div>
                   <div>
                     <label className="block text-sm font-medium text-gray-700">版本名稱 (Version Name)</label>
-                    <input required type="text" className="form-input" value={versionFormData.version_name} onChange={e => setVersionFormData({...versionFormData, version_name: e.target.value})} placeholder="例如: 1.0.5"/>
+                    <input required type="text" className="form-input" value={versionFormData.version_name} onChange={e => setVersionFormData({...versionFormData, version_name: e.target.value})} placeholder="選取 APK 自動填入"/>
                   </div>
                 </div>
                 <div>
-                  <label className="block text-sm font-medium text-gray-700">APK 檔案</label>
-                  <input required type="file" accept=".apk" className="form-input" onChange={e => setVersionFormData({...versionFormData, file: e.target.files[0]})} />
-                </div>
-                <div>
                   <label className="block text-sm font-medium text-gray-700">最低支援版本 (Code)</label>
-                  <input required type="number" className="form-input" value={versionFormData.min_supported_version} onChange={e => setVersionFormData({...versionFormData, min_supported_version: e.target.value})}/>
+                  <input required min="0" type="number" className="form-input" value={versionFormData.min_supported_version} onChange={e => setVersionFormData({...versionFormData, min_supported_version: e.target.value})}/>
+                  <p className="text-xs text-gray-500 mt-1">
+                    填 <span className="font-mono">0</span> 表示不設門檻；若未勾選「強制全部更新」，凡裝置目前版本低於此代碼將自動強制更新至此版本。
+                  </p>
                 </div>
                 <div className="flex items-center mt-4">
                   <input
@@ -808,8 +909,12 @@ const fetchApps = async () => {
                 </div>
                 
                 <div className="flex justify-end gap-2 mt-6 pt-4 border-t">
-                  <button type="button" onClick={() => setShowVersionModal(false)} className="modal-secondary-button">取消</button>
-                  <button type="submit" disabled={isSubmitting} className="modal-primary-button flex items-center">
+                  <button type="button" onClick={() => { setShowVersionModal(false); resetVersionModalState(); }} className="modal-secondary-button">取消</button>
+                  <button
+                    type="submit"
+                    disabled={isSubmitting || apkParsing || Boolean(apkMeta?.packageName && rawApp?.app_id && apkMeta.packageName !== rawApp.app_id)}
+                    className="modal-primary-button flex items-center disabled:opacity-50"
+                  >
                     {isSubmitting ? '上傳中請稍候...' : <><UploadCloud className="w-4 h-4 mr-2"/> 確認上傳</>}
                   </button>
                 </div>
