@@ -4,9 +4,6 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta, timezone 
 import bcrypt
-import mailtrap as mt
-from email.mime.text import MIMEText
-from email.header import Header
 from pydantic import BaseModel, Field
 from jose import jwt, JWTError
 
@@ -17,6 +14,7 @@ from ...core.system_settings import (
     get_session_timeout_minutes,
     get_system_name,
 )
+from ...core.email_service import get_email_config, send_email
 from ...config import settings
 from ...models.admin_user import AdminUser
 
@@ -24,15 +22,6 @@ router = APIRouter(tags=["Auth V2"])
 
 FAILED_LOGIN_CACHE = {}
 USED_RESET_TOKENS = set()
-# === Mailtrap SMTP 連線設定 ===
-SMTP_SERVER = "sandbox.smtp.mailtrap.io"
-SMTP_PORT = 2525  # Mailtrap 支援 2525, 587, 25 或 465
-# kowloondairy要domain verivication
-SENDER_EMAIL = "hello@demomailtrap.co"
-SENDER_NAME = "維記牛奶後台系統"
-MAILTRAP_USERNAME = "您的_MAILTRAP_使用者名稱" 
-MAILTRAP_PASSWORD = "您的_MAILTRAP_密碼"
-mailtrap_client = mt.MailtrapClient(token="430db30b3ffbfe9a158640c034607db0")
 
 class ForgotPasswordRequest(BaseModel):
     email: str = Field(..., description="管理員帳號")
@@ -93,6 +82,7 @@ async def login_v2(form_data: OAuth2PasswordRequestForm = Depends(), db: Session
     user_app_id = getattr(user, "app_id", None)
     user_department_code = getattr(user, "department_code", None)
     user_permission_level = getattr(user, "permission_level", 1)
+    user_display_name = (getattr(user, "display_name", None) or "").strip() or str(user.username)
 
     timeout_minutes = get_session_timeout_minutes(db)
     is_exempt = (user.id == 1)
@@ -101,6 +91,7 @@ async def login_v2(form_data: OAuth2PasswordRequestForm = Depends(), db: Session
         data={
             "sub": str(user.username),
             "user_id": user.id,
+            "display_name": user_display_name,
             "is_superuser": is_super,
             "app_id": user_app_id,
             "department_code": user_department_code,
@@ -120,6 +111,8 @@ async def login_v2(form_data: OAuth2PasswordRequestForm = Depends(), db: Session
         "user": {
             "user_id": user.id,
             "user_name": str(user.username),
+            "display_name": user_display_name,
+            "email": user.email,
             "is_active": user.is_active,
             "is_superuser": is_super,
             "app_id": user.app_id,
@@ -179,8 +172,10 @@ async def forgot_password(
         )
 
         safe_token = reset_token.decode('utf-8') if isinstance(reset_token, bytes) else str(reset_token)
-        # localhost:3000 是前端的 URL，請根據實際部署環境修改
-        reset_link = f"http://localhost:3000/forgot-password?token={safe_token}"
+        email_cfg = get_email_config(db)
+        reset_base = (email_cfg.get("reset_base_url") or "http://localhost:3000").rstrip("/")
+        reset_link = f"{reset_base}/forgot-password?token={safe_token}"
+        display_name = (getattr(user, "display_name", None) or "").strip() or str(user.username)
         # email內容
         email_html_content = f"""
         <div style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; max-width: 500px; padding: 24px; border: 1px solid #e2e8f0; border-radius: 8px; color: #1e293b; background-color: #ffffff;">      
@@ -188,7 +183,7 @@ async def forgot_password(
                 【維記牛奶】管理員密碼重設要求
             </h3>
             <p style="font-size: 14px; line-height: 1.6; margin-bottom: 20px;">
-                您好，系統收到您（帳號：<strong>{user.username}</strong>）重設密碼的申請。<br>
+                您好，系統收到您（<strong>{display_name}</strong>）重設密碼的申請。<br>
                 請點擊下方按鈕前往安全頁面設定新密碼：
             </p>         
             <div style="margin: 24px 0;">
@@ -209,15 +204,13 @@ async def forgot_password(
         """
 
         system_name = get_system_name(db)
-        mail = mt.Mail(
-            sender=mt.Address(email=SENDER_EMAIL, name=system_name or SENDER_NAME),
-            to=[mt.Address(email=user.email)],
+        send_email(
+            db,
+            to_email=user.email,
             subject=f"[{system_name}] 重設您的管理員密碼",
-            html=email_html_content,
-            category="Password Reset"
+            html_content=email_html_content,
+            category="Password Reset",
         )
-
-        response = mailtrap_client.send(mail)
         
         return success_response
 

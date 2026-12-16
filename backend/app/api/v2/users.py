@@ -4,13 +4,44 @@ from sqlalchemy.orm import Session
 from sqlalchemy import collate
 from typing import List, Optional
 from collections import Counter
+import bcrypt
+import re
 from ...database import get_db
 from ...core.security import verify_token, hash_password
 from ...models.admin_user import AdminUser
 from .auth import FAILED_LOGIN_CACHE
 from ...models.department import Department
 from ...models.device import Device
-import json 
+import json
+
+_EMAIL_FORMAT_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _user_display_name(u: AdminUser) -> str:
+    return (getattr(u, "display_name", None) or "").strip() or str(u.username)
+
+
+def _resolve_current_user(db: Session, token: dict) -> AdminUser:
+    uid = token.get("user_id")
+    username = token.get("sub")
+    user = None
+    if uid is not None:
+        user = db.query(AdminUser).filter(AdminUser.id == uid).first()
+    if user is None and username:
+        user = db.query(AdminUser).filter(AdminUser.username == str(username)).first()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到目前登入帳號")
+    return user
+
+
+class SelfProfileUpdate(BaseModel):
+    display_name: Optional[str] = None
+    email: Optional[str] = None
+
+
+class SelfPasswordChange(BaseModel):
+    current_password: str
+    new_password: str 
 
 router = APIRouter(tags=["Users V2"])
 
@@ -89,6 +120,7 @@ async def get_users(db: Session = Depends(get_db), token: dict = Depends(verify_
         result.append({
             "id": u.id, 
             "username": u.username, 
+            "display_name": _user_display_name(u),
             "email": u.email, 
             "is_active": u.is_active, 
             "is_superuser": is_super,
@@ -121,6 +153,7 @@ async def get_assignable_users(
         {
             "id": u.id,
             "username": u.username,
+            "display_name": _user_display_name(u),
             "email": u.email,
             "department_code": u.department_code,
             "department_name_zh": dept_map[u.department_code].dept_name_zh if u.department_code in dept_map else None,
@@ -363,9 +396,12 @@ async def create_user(data: dict, db: Session = Depends(get_db), token: dict = D
         if final_perm_level not in (1, 2, 3):
             raise HTTPException(status_code=400, detail="invalidPermissionLevel")
 
+    raw_display = (data.get("display_name") or "").strip()
+
     # 新增至資料庫
     new_user = AdminUser(
         username=data["username"],
+        display_name=raw_display or data["username"],
         email=user_email,
         hashed_password=hash_password(data["password"]),
         is_superuser=target_is_superuser,
@@ -425,7 +461,7 @@ async def toggle_user_active(user_id: int, db: Session = Depends(get_db), token:
     status_str = "啟用" if user.is_active else "停用"
     return {
         "status": "success", 
-        "detail": f"已將管理員 {user.username} 的狀態改為：{status_str}",
+        "detail": f"已將管理員 {_user_display_name(user)} 的狀態改為：{status_str}",
         "is_active": user.is_active
     }
 
@@ -453,7 +489,7 @@ async def update_user_permission(
             raise HTTPException(status_code=403, detail="權限不足，必須是高級管理員或超級管理員才能提權")
         
         user.permission_level = 3
-        detail_msg = f"已將 {user.username} 提升為高級管理員"
+        detail_msg = f"已將 {_user_display_name(user)} 提升為高級管理員"
 
     # 降職
     elif action == "demote":
@@ -461,7 +497,7 @@ async def update_user_permission(
             raise HTTPException(status_code=403, detail="權限不足，只有超級管理員可以執行降職操作")
         
         user.permission_level = 2
-        detail_msg = f"已將 {user.username} 降職"
+        detail_msg = f"已將 {_user_display_name(user)} 降職"
 
     db.commit()
     db.refresh(user)
@@ -499,3 +535,100 @@ async def update_user_app_permissions(
         "detail": "用戶 App 權限更新成功",
         "permission_level": user.permission_level
     }
+
+
+@router.get("/users/me")
+async def get_my_profile(
+    db: Session = Depends(get_db),
+    token: dict = Depends(verify_token),
+):
+    """取得目前登入帳號的個人基本資料"""
+    user = _resolve_current_user(db, token)
+    dept = None
+    if user.department_code:
+        dept = db.query(Department).filter(
+            collate(Department.dept_code, "utf8mb4_unicode_ci") == collate(user.department_code, "utf8mb4_unicode_ci")
+        ).first()
+    return {
+        "id": user.id,
+        "username": user.username,
+        "display_name": _user_display_name(user),
+        "email": user.email,
+        "department_code": user.department_code,
+        "department_name_zh": dept.dept_name_zh if dept else None,
+        "department_name_en": dept.dept_name_en if dept else None,
+        "is_superuser": bool(getattr(user, "is_superuser", False)),
+        "permission_level": getattr(user, "permission_level", 1),
+        "last_login": user.last_login.isoformat() if user.last_login else None,
+        "created_at": user.created_at.isoformat() if user.created_at else None,
+    }
+
+
+@router.put("/users/me/profile")
+async def update_my_profile(
+    payload: SelfProfileUpdate,
+    db: Session = Depends(get_db),
+    token: dict = Depends(verify_token),
+):
+    """目前登入帳號自行修改顯示名稱與電子郵件"""
+    user = _resolve_current_user(db, token)
+
+    if payload.display_name is not None:
+        clean_name = payload.display_name.strip()
+        if not clean_name or len(clean_name) > 100:
+            raise HTTPException(status_code=400, detail="顯示名稱不可為空且長度不可超過 100 字元")
+        user.display_name = clean_name
+
+    if payload.email is not None:
+        clean_email = payload.email.strip()
+        if not clean_email or not _EMAIL_FORMAT_RE.match(clean_email):
+            raise HTTPException(status_code=400, detail="請輸入有效的電子郵件格式")
+        dup = db.query(AdminUser).filter(
+            AdminUser.email == clean_email,
+            AdminUser.id != user.id,
+        ).first()
+        if dup:
+            raise HTTPException(status_code=400, detail="此電子郵件已被其他帳號使用")
+        user.email = clean_email
+
+    db.commit()
+    db.refresh(user)
+    return {
+        "status": "success",
+        "detail": "個人資料已更新",
+        "user": {
+            "id": user.id,
+            "username": user.username,
+            "display_name": _user_display_name(user),
+            "email": user.email,
+            "department_code": user.department_code,
+            "is_superuser": bool(getattr(user, "is_superuser", False)),
+            "permission_level": getattr(user, "permission_level", 1),
+        },
+    }
+
+
+@router.put("/users/me/password")
+async def change_my_password(
+    payload: SelfPasswordChange,
+    db: Session = Depends(get_db),
+    token: dict = Depends(verify_token),
+):
+    """目前登入帳號驗證舊密碼後修改密碼"""
+    user = _resolve_current_user(db, token)
+
+    if not payload.current_password:
+        raise HTTPException(status_code=400, detail="請輸入目前密碼")
+    if not bcrypt.checkpw(payload.current_password.encode("utf-8"), user.hashed_password.encode("utf-8")):
+        raise HTTPException(status_code=400, detail="目前密碼不正確")
+
+    if len(payload.new_password or "") < 6:
+        raise HTTPException(status_code=400, detail="新密碼長度至少需 6 個字元")
+    if payload.new_password == payload.current_password:
+        raise HTTPException(status_code=400, detail="新密碼不可與目前密碼相同")
+
+    user.hashed_password = bcrypt.hashpw(
+        payload.new_password.encode("utf-8"), bcrypt.gensalt()
+    ).decode("utf-8")
+    db.commit()
+    return {"status": "success", "detail": "密碼已成功更新"}

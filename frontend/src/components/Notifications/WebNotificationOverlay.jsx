@@ -147,7 +147,7 @@ export function WebNotificationProvider({ children }) {
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-                <span>發送者：{activeUrgent.sender_username || '系統管理員'}</span>
+                <span>發送者：{activeUrgent.sender_display_name || activeUrgent.sender_username || '系統管理員'}</span>
                 <span className="inline-flex items-center gap-1">
                   <Clock className="w-3.5 h-3.5" />
                   有效至 {formatTime(activeUrgent.effective_end_at)}
@@ -188,7 +188,7 @@ export function WebNotificationProvider({ children }) {
             <div className="p-5 space-y-4">
               <div className="text-xs text-slate-500 flex flex-wrap items-center justify-between gap-2">
                 <span>對象：{selectedDetail.target_label || '全體'}</span>
-                <span>發送者：{selectedDetail.sender_username || 'admin'}</span>
+                <span>發送者：{selectedDetail.sender_display_name || selectedDetail.sender_username || '系統管理員'}</span>
               </div>
               <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 text-sm text-slate-800 whitespace-pre-wrap break-words">
                 {selectedDetail.body}

@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import {
   LayoutDashboard, Package, Smartphone, Users,
-  Settings, LogOut, Menu, ShieldCheck, Building2, Bell, Wifi
+  Settings, LogOut, Menu, ShieldCheck, Building2, Bell, Wifi, UserCircle
 } from 'lucide-react';
 import Login from './components/Auth/Login';
 import ForgotPassword from './components/User/ForgotPassword';
@@ -11,6 +11,7 @@ import DeviceMonitoring from './components/Devices/DeviceMonitoring';
 import SystemSettings from './components/Settings/SystemSettings';
 import StoreManagement from './components/Store/StoreManagement';
 import UserManagement from './components/User/UserManagement';
+import UserProfileSettings from './components/User/UserProfileSettings';
 import DepartmentManagement from './components/Departments/DepartmentManagement';
 import NotificationCenter from './components/Notifications/NotificationCenter';
 import WifiManagement from './components/Wifi/WifiManagement';
@@ -34,7 +35,8 @@ const VIEW_META = {
   wifi: { title: 'Wi-Fi 設定檔管理', subtitle: '集中管理企業 Wi-Fi 名稱與加密密碼，支援單機連線測試（失敗自動回滾）與批次發佈' },
   departments: { title: '部門管理', subtitle: '新增、編輯與維護企業部門代碼及關聯設備／帳號統計' },
   users_v2: { title: '帳號與權限管理', subtitle: '設定後台管理員帳號、部門歸屬與 App 存取權限' },
-  settings: { title: '系統設定', subtitle: '管理一般參數、安全性策略、API 金鑰與資料庫維護' },
+  settings: { title: '系統設定', subtitle: '管理一般參數、安全性策略、郵件伺服器與資料庫維護' },
+  profile: { title: '個人帳號設定', subtitle: '更新您的顯示名稱、電子郵件與登入密碼' },
 };
 
 function MainLayout({ setIsAuthenticated }) {
@@ -42,7 +44,27 @@ function MainLayout({ setIsAuthenticated }) {
   const [deviceInitialSearch, setDeviceInitialSearch] = useState('');
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [apiMeta, setApiMeta] = useState({ api_version: null, env: null, system_name: '版本控制中心' });
-  const user = AuthUser.fromStorage();
+  const [currentUser, setCurrentUser] = useState(() => AuthUser.fromStorage());
+  const user = currentUser;
+
+  useEffect(() => {
+    const syncUser = () => setCurrentUser(AuthUser.fromStorage());
+    window.addEventListener('user-profile-updated', syncUser);
+    if (localStorage.getItem('apiMode') !== 'v1') {
+      api.getMyProfile()
+        .then((p) => {
+          if (p) {
+            AuthUser.updateProfileStorage({
+              displayName: p.display_name,
+              email: p.email,
+            });
+            setCurrentUser(AuthUser.fromStorage());
+          }
+        })
+        .catch(() => {});
+    }
+    return () => window.removeEventListener('user-profile-updated', syncUser);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -89,6 +111,7 @@ function MainLayout({ setIsAuthenticated }) {
     ...(user.isAccessibleLevel(3) ? [{ name: '部門管理', icon: Building2, view: 'departments' }] : []),
     ...(user.isAccessibleLevel(3) ? [{ name: '帳號管理', icon: Users, view: 'users_v2' }] : []),
     ...(user.isAccessibleLevel(3) ? [{ name: '系統設定', icon: Settings, view: 'settings' }] : []),
+    { name: '個人設定', icon: UserCircle, view: 'profile' },
   ];
 
   const activeMeta = VIEW_META[currentView] || VIEW_META.dashboard;
@@ -120,6 +143,8 @@ function MainLayout({ setIsAuthenticated }) {
         return <UserManagement />;
       case 'settings':
         return <SystemSettings />;
+      case 'profile':
+        return <UserProfileSettings />;
       default:
         return <Dashboard onNavigate={handleNavigate} />;
     }
@@ -153,20 +178,30 @@ function MainLayout({ setIsAuthenticated }) {
         </div>
 
         {/* User Profile Card */}
-        {sidebarOpen && user.userName && (
-          <div className="mx-3 mt-4 p-3 rounded-2xl bg-slate-900/90 border border-slate-800">
+        {sidebarOpen && user.getDisplayName() && (
+          <button
+            type="button"
+            onClick={() => handleNavigate('profile')}
+            title="點擊前往個人設定"
+            className={`mx-3 mt-4 p-3 rounded-2xl border text-left transition ${
+              currentView === 'profile'
+                ? 'bg-indigo-600/20 border-indigo-400/50'
+                : 'bg-slate-900/90 border-slate-800 hover:border-slate-700 hover:bg-slate-900'
+            }`}
+          >
             <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-indigo-500/20 border border-indigo-400/30 text-indigo-300 flex items-center justify-center text-xs font-bold uppercase shrink-0">
-                {user.userName.slice(0, 2)}
+              <div className="w-8 h-8 rounded-xl bg-indigo-500/20 border border-indigo-400/30 text-indigo-300 flex items-center justify-center text-xs font-bold shrink-0">
+                {user.getDisplayName().slice(0, 2)}
               </div>
-              <div className="min-w-0">
-                <p className="text-xs font-semibold text-white truncate">{user.userName}</p>
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-semibold text-white truncate">{user.getDisplayName()}</p>
                 <p className="text-[11px] text-slate-400 truncate">
                   {user.departmentCode || '全公司 / 未指定部門'}
                 </p>
               </div>
+              <UserCircle className="w-4 h-4 text-slate-400 shrink-0" />
             </div>
-          </div>
+          </button>
         )}
 
         {/* Navigation */}

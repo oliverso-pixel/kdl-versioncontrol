@@ -136,9 +136,6 @@ async def screen_control(
 ):
     """遠端螢幕控制"""
     
-    if not settings.IS_PROD:
-        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
-
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -1460,9 +1457,6 @@ async def send_admin_command(
 ):
     """管理員後台發送指令給 MDM，並寫入 Command History"""
     
-    if not settings.IS_PROD:
-        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
-
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -1597,9 +1591,6 @@ async def get_device_command_result(
     "offline_failed"; rows added later carry the actual reply payload under
     `result_data`. Returns an empty list until the device replies.
     """
-    if not settings.IS_PROD:
-        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
-
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -1665,9 +1656,6 @@ async def get_device_command_history(
     token_payload: dict = Depends(verify_token),
 ):
     """[Web Panel] 查詢指定設備的指令執行歷史與待派送/待 ACK 佇列"""
-    if not settings.IS_PROD:
-        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
-
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -2139,9 +2127,6 @@ async def get_dashboard_app_version_distribution(
 
 @router.get("/admin/devices/{android_id}/installed-apps")
 async def get_device_installed_apps(android_id: str, db: Session = Depends(get_db), token: dict = Depends(verify_token)):
-    if not settings.IS_PROD:
-        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
-
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -2165,9 +2150,6 @@ async def get_device_location_history(
 ):
     """不帶 date：最新 limit 筆；帶 date=YYYY-MM-DD：該日全部軌跡 (上限 1000 筆)，由早到晚。
     時間以 gps_time (實際定位時刻) 為準，沒有才用 created_at，補送的離線點才會落在正確日期。"""
-    if not settings.IS_PROD:
-        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
-
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -2222,9 +2204,6 @@ async def get_device_battery_history(
     token: dict = Depends(verify_token)
 ):
     """[V2 Web Panel] 取得設備電量走勢資料（包含離線補送點與當時 Wi-Fi SSID）"""
-    if not settings.IS_PROD:
-        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
-
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -2330,6 +2309,12 @@ async def get_mssql_location_history(
         mssql_db.close()
 
 # ----------------- All Device ----------------- #
+def _fmt_user_display(u: Optional[AdminUser]) -> Optional[str]:
+    if not u:
+        return None
+    return (getattr(u, "display_name", None) or "").strip() or u.username
+
+
 @router.get("/admin/devices")
 async def get_all_devices_v2(db: Session = Depends(get_db), token: dict = Depends(verify_token)):
 
@@ -2386,6 +2371,7 @@ async def get_all_devices_v2(db: Session = Depends(get_db), token: dict = Depend
             "department_name_en": dept.dept_name_en if dept else None,
             "assigned_user_id": d.assigned_user_id,
             "assigned_username": assigned_user.username if assigned_user else None,
+            "assigned_display_name": _fmt_user_display(assigned_user),
             "notes": d.notes
         })
     return result
@@ -2400,9 +2386,6 @@ async def get_device_app_config(
 ):
 
     """[Web Panel] 取得指定設備的指定 App 設定 (附 updated_at 供同步 badge 顯示)"""
-
-    if not settings.IS_PROD:
-        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
 
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
@@ -2430,9 +2413,6 @@ async def update_device_app_config(
 ):
     """[Web Panel] 修改設定並推播給線上設備"""
     
-    if not settings.IS_PROD:
-        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
-
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -2583,6 +2563,13 @@ async def send_mdm_notification(
 
     expires_in_seconds = max(60, int((eff_end - now_naive).total_seconds()))
     sender_username = str(token_payload.get("sub") or token_payload.get("username") or "admin")
+    sender_uid = token_payload.get("user_id")
+    sender_user = None
+    if sender_uid is not None:
+        sender_user = db.query(AdminUser).filter(AdminUser.id == sender_uid).first()
+    if sender_user is None and sender_username:
+        sender_user = db.query(AdminUser).filter(AdminUser.username == sender_username).first()
+    sender_display_name = _fmt_user_display(sender_user) or sender_username
 
     target_value = None
     target_label = None
@@ -2629,7 +2616,7 @@ async def send_mdm_notification(
         if not target_user:
             raise HTTPException(status_code=404, detail="找不到指定用戶")
         target_value = str(target_user.id)
-        target_label = f"用戶：{target_user.username}"
+        target_label = f"用戶：{_fmt_user_display(target_user)}"
         if send_to_app:
             targets = db.query(Device).filter(
                 Device.is_active == True,
@@ -2678,7 +2665,7 @@ async def send_mdm_notification(
             "title": title,
             "body": body,
             "priority": priority,
-            "sender": sender_username,
+            "sender": sender_display_name,
             "sent_at_ms": sent_ts_ms,
             "effective_start_at_ms": eff_start_ms,
             "effective_end_at_ms": eff_end_ms,
@@ -2860,6 +2847,9 @@ async def list_mdm_notifications(
     ack_by_id = {nid: int(cnt) for nid, cnt in ack_rows}
     web_ack_by_id = {nid: int(cnt) for nid, cnt in web_ack_rows}
 
+    username_display_map = {
+        u.username: _fmt_user_display(u) for u in db.query(AdminUser).all()
+    }
     items = []
     for n in notifications:
         counts = stats_by_id.get(n.id, {})
@@ -2873,6 +2863,7 @@ async def list_mdm_notifications(
             "target_value": n.target_value,
             "target_label": n.target_label,
             "sender_username": n.sender_username,
+            "sender_display_name": username_display_map.get(n.sender_username, n.sender_username),
             "expires_in_hours": n.expires_in_hours,
             "effective_start_at": hkt_naive_to_iso(n.effective_start_at),
             "effective_end_at": hkt_naive_to_iso(n.effective_end_at),
@@ -2915,7 +2906,9 @@ async def get_notification_deliveries(
         if device_ids else {}
     )
     dept_map = {dept.dept_code: dept for dept in db.query(Department).all()}
-    user_map = {u.id: u for u in db.query(AdminUser).all()}
+    all_users = db.query(AdminUser).all()
+    user_map = {u.id: u for u in all_users}
+    username_display_map = {u.username: _fmt_user_display(u) for u in all_users}
 
     items = []
     for deliv in deliveries:
@@ -2932,6 +2925,7 @@ async def get_notification_deliveries(
             "department_code": dev.department_code if dev else None,
             "department_name_zh": dept.dept_name_zh if dept else None,
             "assigned_username": assigned_user.username if assigned_user else None,
+            "assigned_display_name": _fmt_user_display(assigned_user),
             "is_online": bool(dev.is_online) if dev else False,
             "status": deliv.status,
             "error_message": deliv.error_message,
@@ -2952,6 +2946,7 @@ async def get_notification_deliveries(
             "target_type": noti.target_type,
             "target_label": noti.target_label,
             "sender_username": noti.sender_username,
+            "sender_display_name": username_display_map.get(noti.sender_username, noti.sender_username),
             "expires_in_hours": noti.expires_in_hours,
             "effective_start_at": hkt_naive_to_iso(noti.effective_start_at),
             "effective_end_at": hkt_naive_to_iso(noti.effective_end_at),
@@ -3004,6 +2999,9 @@ async def get_active_web_notifications(
         ).all()
         ack_map = {a.notification_id: a.acknowledged_at for a in acks}
 
+    username_display_map = {
+        u.username: _fmt_user_display(u) for u in db.query(AdminUser).all()
+    }
     return {
         "status": "success",
         "items": [
@@ -3016,6 +3014,7 @@ async def get_active_web_notifications(
                 "target_type": n.target_type,
                 "target_label": n.target_label,
                 "sender_username": n.sender_username,
+                "sender_display_name": username_display_map.get(n.sender_username, n.sender_username),
                 "effective_start_at": hkt_naive_to_iso(n.effective_start_at),
                 "effective_end_at": hkt_naive_to_iso(n.effective_end_at),
                 "created_at": hkt_naive_to_iso(n.created_at),
@@ -3142,9 +3141,6 @@ async def get_device_indoor_history(
     token: dict = Depends(verify_token),
 ):
     """[V2 Web Panel] 取得裝置室內定位彙總、最近一次掃描到的周邊 AP 與歷史紀錄"""
-    if not settings.IS_PROD:
-        raise HTTPException(status_code=503, detail="MSSQL sync is only enabled in production environment")
-
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")

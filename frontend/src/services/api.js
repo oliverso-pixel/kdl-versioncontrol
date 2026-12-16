@@ -425,6 +425,25 @@ class ApiService {
     return this.request('/api/v2/auth/session-config');
   }
 
+  // V2 Current User Profile
+  async getMyProfile() {
+    return this.request('/api/v2/users/me');
+  }
+
+  async updateMyProfile(data) {
+    return this.request('/api/v2/users/me/profile', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async changeMyPassword(data) {
+    return this.request('/api/v2/users/me/password', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  }
+
   // System settings
   async getSystemSettings() {
     return this.request('/api/admin/settings');
@@ -434,6 +453,13 @@ class ApiService {
     return this.request('/api/admin/settings', {
       method: 'PUT',
       body: JSON.stringify(settings),
+    });
+  }
+
+  async testEmailSettings(data) {
+    return this.request('/api/admin/settings/email/test', {
+      method: 'POST',
+      body: JSON.stringify(data),
     });
   }
 

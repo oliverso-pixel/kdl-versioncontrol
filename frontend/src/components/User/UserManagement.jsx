@@ -10,12 +10,14 @@ const UserManagement = () => {
   const permissionLevel = parseInt(localStorage.getItem('permissionLevel') || '1', 10);
   const hasManagePermission = isSuperuser || permissionLevel >= 3;
   const isCurrentUser = (id) => String(currentUserId) === String(id);
+  const getDisplayName = (u) => (u?.display_name || '').trim() || u?.username || '';
   const [users, setUsers] = useState([]);
   const [searchTerm, setSearchTerm] = useState('');
   const [loading, setLoading] = useState(true);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newUser, setNewUser] = useState({
     username: '',
+    display_name: '',
     password: '',
     email: '',
     is_superuser: false,
@@ -102,7 +104,7 @@ const UserManagement = () => {
     try {
       await api.createUser(newUser);
       setShowCreateModal(false);
-      setNewUser({ username: '', password: '', email: '', is_superuser: false, dept_code: '', app_id: [], permission_level: 2 });
+      setNewUser({ username: '', display_name: '', password: '', email: '', is_superuser: false, dept_code: '', app_id: [], permission_level: 2 });
       fetchUsers();
       alert('使用者建立成功');
     } catch (err) {
@@ -137,7 +139,7 @@ const UserManagement = () => {
       return;
     }
 
-    if (window.confirm(`確定要刪除使用者「${user.username}」嗎？`)) {
+    if (window.confirm(`確定要刪除使用者「${getDisplayName(user)}」嗎？`)) {
       try {
         await api.deleteUser(user.id);
 
@@ -157,7 +159,7 @@ const UserManagement = () => {
   const handleToggleUserActive = async (user) => {
     const actionText = user.is_active ? '停用' : '啟用';
 
-    const confirmToggle = window.confirm(`確定要將使用者「${user.username}」${actionText} 嗎？`);
+    const confirmToggle = window.confirm(`確定要將使用者「${getDisplayName(user)}」${actionText} 嗎？`);
     if (!confirmToggle || currentUserId === user.id || (user.is_superuser && user.is_active)) return;
 
     try {
@@ -179,7 +181,7 @@ const UserManagement = () => {
     const isCurrentlyPromoted = user.permission_level === 3;
 
     let action = "promote";
-    let confirmMessage = `確定要將使用者「${user.username}」提升為高級管理員嗎？`;
+    let confirmMessage = `確定要將使用者「${getDisplayName(user)}」提升為高級管理員嗎？`;
 
     if (isCurrentlyPromoted) {
       if (!isSuperuser) {
@@ -187,7 +189,7 @@ const UserManagement = () => {
         return;
       }
       action = "demote";
-      confirmMessage = `確定要將管理員「${user.username}」降職嗎？`;
+      confirmMessage = `確定要將管理員「${getDisplayName(user)}」降職嗎？`;
     }
 
     const proceed = window.confirm(confirmMessage);
@@ -196,7 +198,7 @@ const UserManagement = () => {
     try {
       await api.updateUserPermission(user.id, action);
 
-      alert(action === "promote" ? `已成功提升「${user.username}」！` : `已成功降職「${user.username}」！`);
+      alert(action === "promote" ? `已成功提升「${getDisplayName(user)}」！` : `已成功降職「${getDisplayName(user)}」！`);
       if (typeof fetchUsers === 'function') fetchUsers();
     } catch (err) {
       console.error('權限變更失敗:', err);
@@ -258,7 +260,7 @@ const UserManagement = () => {
     const q = (searchTerm || '').trim().toLowerCase();
     if (!q) return true;
     return (
-      (user.username || '').toLowerCase().includes(q) ||
+      getDisplayName(user).toLowerCase().includes(q) ||
       (user.email || '').toLowerCase().includes(q) ||
       String(user.department_code || '').toLowerCase().includes(q)
     );
@@ -290,7 +292,21 @@ const UserManagement = () => {
                     className="form-input"
                     value={newUser.username}
                     onChange={(e) => setNewUser({ ...newUser, username: e.target.value })}
-                    placeholder="帳號名稱"
+                    placeholder="登入用帳號名稱"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-gray-700">
+                    顯示名稱 (Display Name)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={100}
+                    className="form-input"
+                    value={newUser.display_name}
+                    onChange={(e) => setNewUser({ ...newUser, display_name: e.target.value })}
+                    placeholder="顯示於系統介面，留空則預設同帳號"
                   />
                 </div>
 
@@ -585,7 +601,7 @@ const UserManagement = () => {
                     </div>
                     <div className="ml-4">
                       <div className="text-sm font-medium text-gray-900">
-                        {user.username}
+                        {getDisplayName(user)}
                       </div>
                       {user.is_superuser ? (
                         <span className="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-red-100 text-red-800">
@@ -718,7 +734,7 @@ const UserManagement = () => {
             <div className="mb-4">
               <h3 className="text-lg font-medium text-gray-900">修改 App 存取權限</h3>
               <p className="text-sm text-gray-500 mt-1">
-                正在編輯使用者：<span className="font-semibold text-gray-700">{editingUser.username}</span>
+                正在編輯使用者：<span className="font-semibold text-gray-700">{getDisplayName(editingUser)}</span>
               </p>
             </div>
 

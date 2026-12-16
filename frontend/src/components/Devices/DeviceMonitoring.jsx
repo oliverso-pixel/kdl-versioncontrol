@@ -824,7 +824,8 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                       (device.indoor_zone && device.indoor_zone.toLowerCase().includes(q)) ||
                       (device.department_code && device.department_code.toLowerCase().includes(q)) ||
                       (device.department_name_zh && device.department_name_zh.toLowerCase().includes(q)) ||
-                      (device.assigned_username && device.assigned_username.toLowerCase().includes(q));
+                      ((device.assigned_display_name || device.assigned_username) &&
+                        (device.assigned_display_name || device.assigned_username).toLowerCase().includes(q));
 
     const matchOnline = filterOnline === 'all' ? true :
                         filterOnline === 'online' ? device.is_online : !device.is_online;
@@ -1030,10 +1031,10 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                     <Building2 className="w-3 h-3" />
                     {device.department_name_zh || device.department_code || '未分配部門'}
                   </span>
-                  {device.assigned_username && (
+                  {(device.assigned_display_name || device.assigned_username) && (
                     <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold border bg-violet-50 text-violet-700 border-violet-200">
                       <User className="w-3 h-3" />
-                      {device.assigned_username}
+                      {device.assigned_display_name || device.assigned_username}
                     </span>
                   )}
                   {device.device_brand && (
@@ -1199,7 +1200,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                   <option value="">未指派用戶</option>
                   {assignableUsers.map((u) => (
                     <option key={u.id} value={String(u.id)}>
-                      {u.username}{u.department_code ? ` (${u.department_code})` : ''}
+                      {u.display_name || u.username}{u.department_code ? ` (${u.department_code})` : ''}
                     </option>
                   ))}
                 </select>
@@ -1288,10 +1289,10 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                       {liveDevice?.department_name_zh || selectedDevice.department_name_zh || liveDevice?.department_code || selectedDevice.department_code}
                     </span>
                   )}
-                  {(liveDevice?.assigned_username || selectedDevice.assigned_username) && (
+                  {(liveDevice?.assigned_display_name || selectedDevice.assigned_display_name || liveDevice?.assigned_username || selectedDevice.assigned_username) && (
                     <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-violet-500/20 text-violet-200 border border-violet-400/30">
                       <User className="w-3 h-3" />
-                      {liveDevice?.assigned_username || selectedDevice.assigned_username}
+                      {liveDevice?.assigned_display_name || selectedDevice.assigned_display_name || liveDevice?.assigned_username || selectedDevice.assigned_username}
                     </span>
                   )}
                 </div>

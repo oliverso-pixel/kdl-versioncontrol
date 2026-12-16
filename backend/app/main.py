@@ -146,6 +146,43 @@ try:
                 conn.execute(text(f"ALTER TABLE device_location_history ADD COLUMN {col_name} {col_def}"))
                 conn.commit()
                 logger.info(f"✅ Added column device_location_history.{col_name}")
+
+        if not conn.execute(text("SHOW COLUMNS FROM admin_users LIKE 'display_name'")).first():
+            conn.execute(text("ALTER TABLE admin_users ADD COLUMN display_name VARCHAR(100) NULL AFTER username"))
+            conn.commit()
+            logger.info("✅ Added column admin_users.display_name")
+        conn.execute(text(
+            "UPDATE admin_users SET display_name = username "
+            "WHERE display_name IS NULL OR TRIM(display_name) = ''"
+        ))
+        conn.commit()
+
+        email_defaults = (
+            ("email", "provider", "mailtrap_api", "郵件發送模式 (mailtrap_api / smtp)"),
+            ("email", "smtp_server", "sandbox.smtp.mailtrap.io", "SMTP 伺服器位址"),
+            ("email", "smtp_port", "2525", "SMTP 連接埠"),
+            ("email", "smtp_use_tls", "true", "是否啟用 STARTTLS/TLS"),
+            ("email", "smtp_username", "", "SMTP 帳號"),
+            ("email", "smtp_password", "", "SMTP 密碼"),
+            ("email", "mailtrap_api_token", "430db30b3ffbfe9a158640c034607db0", "Mailtrap API Token"),
+            ("email", "sender_email", "hello@demomailtrap.co", "寄件者信箱"),
+            ("email", "sender_name", "維記牛奶後台系統", "寄件者顯示名稱（留空則沿用系統名稱）"),
+            ("email", "reset_base_url", "http://localhost:3000", "重設密碼連結前端網址"),
+        )
+        for cat, key, val, desc in email_defaults:
+            exists = conn.execute(
+                text("SELECT id FROM system_settings WHERE category = :c AND `key` = :k LIMIT 1"),
+                {"c": cat, "k": key},
+            ).first()
+            if not exists:
+                conn.execute(
+                    text(
+                        "INSERT INTO system_settings (category, `key`, value, description, created_at, updated_at) "
+                        "VALUES (:c, :k, :v, :d, NOW(), NOW())"
+                    ),
+                    {"c": cat, "k": key, "v": val, "d": desc},
+                )
+                conn.commit()
 except Exception as e:
     logger.warning(f"⚠️ Could not auto-ensure schema migrations: {e}")
 

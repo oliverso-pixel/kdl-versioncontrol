@@ -1,5 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { Settings, Key, Shield, Database, Save, Plus, Clock, Info } from 'lucide-react';
+import {
+  Settings, Key, Shield, Database, Save, Plus, Clock, Info,
+  Mail, Send, CheckCircle2, AlertCircle, Eye, EyeOff,
+} from 'lucide-react';
 import api from '../../services/api';
 import { formatDateTime } from '../../utils/date';
 import DatabaseManagementPanel from './DatabaseManagementPanel';
@@ -18,6 +21,26 @@ const DEFAULT_SETTINGS = {
     max_login_attempts: 5,
     session_timeout: 60,
   },
+  email: {
+    provider: 'mailtrap_api',
+    smtp_server: 'sandbox.smtp.mailtrap.io',
+    smtp_port: 2525,
+    smtp_use_tls: true,
+    smtp_username: '',
+    smtp_password: '',
+    smtp_password_set: false,
+    mailtrap_api_token: '',
+    mailtrap_api_token_set: false,
+    sender_email: 'hello@demomailtrap.co',
+    sender_name: '維記牛奶後台系統',
+    reset_base_url: 'http://localhost:3000',
+  },
+};
+
+const parseBool = (val, fallback = true) => {
+  if (typeof val === 'boolean') return val;
+  if (val === undefined || val === null || val === '') return fallback;
+  return ['true', '1', 'yes', 'on'].includes(String(val).trim().toLowerCase());
 };
 
 const mergeSettings = (raw) => ({
@@ -34,6 +57,20 @@ const mergeSettings = (raw) => ({
     max_login_attempts: Number(raw?.security?.max_login_attempts ?? DEFAULT_SETTINGS.security.max_login_attempts) || 5,
     session_timeout: Number(raw?.security?.session_timeout ?? DEFAULT_SETTINGS.security.session_timeout) || 60,
   },
+  email: {
+    provider: raw?.email?.provider || DEFAULT_SETTINGS.email.provider,
+    smtp_server: raw?.email?.smtp_server ?? DEFAULT_SETTINGS.email.smtp_server,
+    smtp_port: Number(raw?.email?.smtp_port ?? DEFAULT_SETTINGS.email.smtp_port) || 2525,
+    smtp_use_tls: parseBool(raw?.email?.smtp_use_tls, DEFAULT_SETTINGS.email.smtp_use_tls),
+    smtp_username: raw?.email?.smtp_username ?? '',
+    smtp_password: '',
+    smtp_password_set: Boolean(raw?.email?.smtp_password_set),
+    mailtrap_api_token: '',
+    mailtrap_api_token_set: Boolean(raw?.email?.mailtrap_api_token_set),
+    sender_email: raw?.email?.sender_email ?? DEFAULT_SETTINGS.email.sender_email,
+    sender_name: raw?.email?.sender_name ?? DEFAULT_SETTINGS.email.sender_name,
+    reset_base_url: raw?.email?.reset_base_url ?? DEFAULT_SETTINGS.email.reset_base_url,
+  },
 });
 
 const SystemSettings = () => {
@@ -41,6 +78,12 @@ const SystemSettings = () => {
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
   const [apiMeta, setApiMeta] = useState({ env: null, is_prod: false });
   const [saving, setSaving] = useState(false);
+
+  const [showSmtpPassword, setShowSmtpPassword] = useState(false);
+  const [showMailtrapToken, setShowMailtrapToken] = useState(false);
+  const [testEmail, setTestEmail] = useState(() => localStorage.getItem('userEmail') || '');
+  const [testingEmail, setTestingEmail] = useState(false);
+  const [emailTestResult, setEmailTestResult] = useState(null);
 
   useEffect(() => {
     fetchSettings();
@@ -58,10 +101,32 @@ const SystemSettings = () => {
     }
   };
 
+  const buildCleanSettingsPayload = () => {
+    const emailCfg = settings.email || DEFAULT_SETTINGS.email;
+    return {
+      general: settings.general,
+      mssql_sync: settings.mssql_sync,
+      security: settings.security,
+      email: {
+        provider: emailCfg.provider || 'mailtrap_api',
+        smtp_server: (emailCfg.smtp_server || '').trim(),
+        smtp_port: String(emailCfg.smtp_port || 2525),
+        smtp_use_tls: emailCfg.smtp_use_tls ? 'true' : 'false',
+        smtp_username: (emailCfg.smtp_username || '').trim(),
+        smtp_password: emailCfg.smtp_password || '',
+        mailtrap_api_token: emailCfg.mailtrap_api_token || '',
+        sender_email: (emailCfg.sender_email || '').trim(),
+        sender_name: (emailCfg.sender_name || '').trim(),
+        reset_base_url: (emailCfg.reset_base_url || '').trim(),
+      },
+    };
+  };
+
   const handleSave = async () => {
     setSaving(true);
     try {
-      await api.updateSystemSettings(settings);
+      await api.updateSystemSettings(buildCleanSettingsPayload());
+      await fetchSettings();
       window.dispatchEvent(new Event('system-settings-updated'));
       alert('設定已儲存並即時生效');
     } catch (err) {
@@ -72,9 +137,40 @@ const SystemSettings = () => {
     }
   };
 
+  const handleTestEmail = async () => {
+    setEmailTestResult(null);
+    const target = (testEmail || '').trim();
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!target || !emailRegex.test(target)) {
+      setEmailTestResult({ type: 'error', text: '請輸入有效的測試收件信箱' });
+      return;
+    }
+
+    setTestingEmail(true);
+    try {
+      const cleanPayload = buildCleanSettingsPayload();
+      const res = await api.testEmailSettings({
+        to_email: target,
+        config: cleanPayload.email,
+      });
+      setEmailTestResult({
+        type: 'success',
+        text: `${res?.detail || '測試郵件發送成功'}${res?.provider ? `（模式：${res.provider}）` : ''}`,
+      });
+    } catch (err) {
+      setEmailTestResult({
+        type: 'error',
+        text: err?.response?.data?.detail || err?.message || '測試郵件發送失敗',
+      });
+    } finally {
+      setTestingEmail(false);
+    }
+  };
+
   const tabs = [
     { id: 'general', name: '一般與同步設定', icon: Settings },
     { id: 'security', name: '安全設定', icon: Shield },
+    { id: 'email', name: '郵件 / SMTP 設定', icon: Mail },
     { id: 'api', name: 'API 金鑰管理', icon: Key },
     { id: 'database', name: '資料庫管理', icon: Database },
   ];
@@ -283,6 +379,331 @@ const SystemSettings = () => {
             </div>
           )}
 
+          {/* 郵件 / SMTP 設定 */}
+          {activeTab === 'email' && (
+            <div className="space-y-6">
+              <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-3 text-xs text-indigo-900 flex items-start gap-2">
+                <Info className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+                <span>
+                  設定忘記密碼重設郵件與系統測試信件的連線方式。儲存後會即時套用至後端，密碼與 API Token 欄位在頁面上會進行遮罩保護，留空儲存即可保留既有設定。
+                </span>
+              </div>
+
+              {/* 發送模式選擇 */}
+              <div className="grid gap-4 sm:grid-cols-2">
+                <button
+                  type="button"
+                  onClick={() => setSettings({
+                    ...settings,
+                    email: { ...settings.email, provider: 'mailtrap_api' },
+                  })}
+                  className={`text-left p-4 rounded-2xl border transition ${
+                    settings.email.provider === 'mailtrap_api'
+                      ? 'border-indigo-500 bg-indigo-50/70 shadow-sm'
+                      : 'border-slate-200 bg-slate-50 hover:bg-white'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm font-bold text-slate-900">Mailtrap API (SDK)</span>
+                    <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${
+                      settings.email.provider === 'mailtrap_api'
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-slate-200 text-slate-600'
+                    }`}>
+                      {settings.email.provider === 'mailtrap_api' ? '使用中' : '切換'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-1">
+                    透過 Mailtrap Token 直接呼叫 API 發送郵件，不依賴本機對外 SMTP 連接埠。
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSettings({
+                    ...settings,
+                    email: { ...settings.email, provider: 'smtp' },
+                  })}
+                  className={`text-left p-4 rounded-2xl border transition ${
+                    settings.email.provider === 'smtp'
+                      ? 'border-indigo-500 bg-indigo-50/70 shadow-sm'
+                      : 'border-slate-200 bg-slate-50 hover:bg-white'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm font-bold text-slate-900">標準 SMTP 伺服器</span>
+                    <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${
+                      settings.email.provider === 'smtp'
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-slate-200 text-slate-600'
+                    }`}>
+                      {settings.email.provider === 'smtp' ? '使用中' : '切換'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-1">
+                    使用 Mailtrap SMTP (`sandbox.smtp.mailtrap.io`) 或企業內部 SMTP 伺服器發信。
+                  </p>
+                </button>
+              </div>
+
+              {/* 共用寄件者設定 */}
+              <div className="grid gap-5 lg:grid-cols-3">
+                <div className="rounded-2xl border border-gray-200 bg-slate-50 p-5 shadow-sm">
+                  <label className="block text-sm font-semibold text-gray-800">
+                    寄件者信箱 (sender_email)
+                  </label>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    發信時的 From 信箱地址（需已通過網域或寄件服務驗證）。
+                  </p>
+                  <input
+                    type="email"
+                    className="mt-3 block w-full border border-gray-300 rounded-xl bg-white px-4 py-2.5 shadow-sm sm:text-sm"
+                    value={settings.email.sender_email}
+                    onChange={(e) => setSettings({
+                      ...settings,
+                      email: { ...settings.email, sender_email: e.target.value },
+                    })}
+                    placeholder="hello@demomailtrap.co"
+                  />
+                </div>
+
+                <div className="rounded-2xl border border-gray-200 bg-slate-50 p-5 shadow-sm">
+                  <label className="block text-sm font-semibold text-gray-800">
+                    寄件者名稱 (sender_name)
+                  </label>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    顯示於收件者信箱的寄件人名稱；留空則自動沿用「系統名稱」。
+                  </p>
+                  <input
+                    type="text"
+                    className="mt-3 block w-full border border-gray-300 rounded-xl bg-white px-4 py-2.5 shadow-sm sm:text-sm"
+                    value={settings.email.sender_name}
+                    onChange={(e) => setSettings({
+                      ...settings,
+                      email: { ...settings.email, sender_name: e.target.value },
+                    })}
+                    placeholder="維記牛奶後台系統"
+                  />
+                </div>
+
+                <div className="rounded-2xl border border-gray-200 bg-slate-50 p-5 shadow-sm">
+                  <label className="block text-sm font-semibold text-gray-800">
+                    重設密碼連結前端網址 (reset_base_url)
+                  </label>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    組合忘記密碼信件內按鈕網址的前綴（不含結尾斜線）。
+                  </p>
+                  <input
+                    type="url"
+                    className="mt-3 block w-full border border-gray-300 rounded-xl bg-white px-4 py-2.5 shadow-sm sm:text-sm font-mono"
+                    value={settings.email.reset_base_url}
+                    onChange={(e) => setSettings({
+                      ...settings,
+                      email: { ...settings.email, reset_base_url: e.target.value },
+                    })}
+                    placeholder="http://localhost:3000"
+                  />
+                </div>
+              </div>
+
+              {/* 模式專屬連線參數 */}
+              {settings.email.provider === 'mailtrap_api' ? (
+                <div className="rounded-2xl border border-gray-200 bg-slate-50 p-5 shadow-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="block text-sm font-semibold text-gray-800">
+                      Mailtrap API Token (mailtrap_api_token)
+                    </label>
+                    {settings.email.mailtrap_api_token_set && (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        已設定
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    請輸入 Mailtrap API Token；若要保持目前資料庫中的 Token 不變，請留空直接儲存。
+                  </p>
+                  <div className="relative mt-3 max-w-xl">
+                    <input
+                      type={showMailtrapToken ? 'text' : 'password'}
+                      className="block w-full border border-gray-300 rounded-xl bg-white pl-4 pr-10 py-2.5 shadow-sm sm:text-sm font-mono"
+                      value={settings.email.mailtrap_api_token}
+                      onChange={(e) => setSettings({
+                        ...settings,
+                        email: { ...settings.email, mailtrap_api_token: e.target.value },
+                      })}
+                      placeholder={
+                        settings.email.mailtrap_api_token_set
+                          ? '已設定（留空將保留現有 Token）'
+                          : '輸入 Mailtrap API Token'
+                      }
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowMailtrapToken((v) => !v)}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                      title={showMailtrapToken ? '隱藏' : '顯示'}
+                    >
+                      {showMailtrapToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-2xl border border-gray-200 bg-slate-50 p-5 shadow-sm space-y-4">
+                  <h4 className="text-sm font-bold text-slate-900">SMTP 伺服器連線參數</h4>
+                  <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                    <div className="lg:col-span-2">
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        SMTP 伺服器 (smtp_server)
+                      </label>
+                      <input
+                        type="text"
+                        className="w-full rounded-xl border border-gray-300 bg-white px-4 py-2 text-sm font-mono"
+                        value={settings.email.smtp_server}
+                        onChange={(e) => setSettings({
+                          ...settings,
+                          email: { ...settings.email, smtp_server: e.target.value },
+                        })}
+                        placeholder="sandbox.smtp.mailtrap.io"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        連接埠 (smtp_port)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        className="w-full rounded-xl border border-gray-300 bg-white px-4 py-2 text-sm font-mono"
+                        value={settings.email.smtp_port}
+                        onChange={(e) => setSettings({
+                          ...settings,
+                          email: { ...settings.email, smtp_port: parseInt(e.target.value || '2525', 10) },
+                        })}
+                      />
+                    </div>
+                    <div className="flex items-end pb-2">
+                      <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          className="h-4 w-4 text-indigo-600 rounded border-gray-300"
+                          checked={Boolean(settings.email.smtp_use_tls)}
+                          onChange={(e) => setSettings({
+                            ...settings,
+                            email: { ...settings.email, smtp_use_tls: e.target.checked },
+                          })}
+                        />
+                        啟用 STARTTLS / TLS
+                      </label>
+                    </div>
+                  </div>
+
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        SMTP 帳號 (smtp_username)
+                      </label>
+                      <input
+                        type="text"
+                        className="w-full rounded-xl border border-gray-300 bg-white px-4 py-2 text-sm font-mono"
+                        value={settings.email.smtp_username}
+                        onChange={(e) => setSettings({
+                          ...settings,
+                          email: { ...settings.email, smtp_username: e.target.value },
+                        })}
+                        placeholder="選填（若伺服器不需驗證可留空）"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="block text-xs font-semibold text-slate-700">
+                          SMTP 密碼 (smtp_password)
+                        </label>
+                        {settings.email.smtp_password_set && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            <CheckCircle2 className="w-3 h-3" />
+                            已設定
+                          </span>
+                        )}
+                      </div>
+                      <div className="relative">
+                        <input
+                          type={showSmtpPassword ? 'text' : 'password'}
+                          className="w-full rounded-xl border border-gray-300 bg-white pl-4 pr-10 py-2 text-sm font-mono"
+                          value={settings.email.smtp_password}
+                          onChange={(e) => setSettings({
+                            ...settings,
+                            email: { ...settings.email, smtp_password: e.target.value },
+                          })}
+                          placeholder={
+                            settings.email.smtp_password_set
+                              ? '已設定（留空將保留現有密碼）'
+                              : '輸入 SMTP 密碼'
+                          }
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowSmtpPassword((v) => !v)}
+                          className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                          title={showSmtpPassword ? '隱藏' : '顯示'}
+                        >
+                          {showSmtpPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* 連線測試區 */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
+                <div className="flex items-center gap-2">
+                  <Send className="w-4 h-4 text-indigo-600" />
+                  <h4 className="text-sm font-bold text-slate-900">郵件連線測試（發送測試信件）</h4>
+                </div>
+                <p className="text-xs text-slate-500">
+                  會直接使用上方目前編輯的參數（未修改密碼／Token 則沿用已儲存密鑰）嘗試寄出測試信，驗證無誤後別忘了點擊下方「儲存設定」。
+                </p>
+                <div className="flex flex-col sm:flex-row gap-3">
+                  <input
+                    type="email"
+                    value={testEmail}
+                    onChange={(e) => setTestEmail(e.target.value)}
+                    placeholder="輸入接收測試郵件的信箱，例如 admin@company.com"
+                    className="flex-1 rounded-xl border border-gray-300 bg-white px-4 py-2 text-sm focus:border-indigo-500 focus:ring-indigo-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleTestEmail}
+                    disabled={testingEmail}
+                    className="inline-flex items-center justify-center px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold shadow-sm transition shrink-0"
+                  >
+                    <Send className="w-3.5 h-3.5 mr-1.5" />
+                    {testingEmail ? '發送測試中...' : '發送測試郵件'}
+                  </button>
+                </div>
+
+                {emailTestResult && (
+                  <div
+                    className={`rounded-xl px-4 py-3 text-xs font-medium flex items-center gap-2 border ${
+                      emailTestResult.type === 'success'
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                        : 'bg-rose-50 text-rose-800 border-rose-200'
+                    }`}
+                  >
+                    {emailTestResult.type === 'success' ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                    )}
+                    <span>{emailTestResult.text}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* API 金鑰管理 */}
           {activeTab === 'api' && (
             <ApiKeyManagement expiryDays={settings.security.api_key_expiry} />
@@ -293,8 +714,8 @@ const SystemSettings = () => {
             <DatabaseManagementPanel />
           )}
 
-          {/* 保存按鈕：僅在一般設定與安全設定分頁顯示 */}
-          {(activeTab === 'general' || activeTab === 'security') && (
+          {/* 保存按鈕：僅在一般設定、安全設定與郵件設定分頁顯示 */}
+          {(activeTab === 'general' || activeTab === 'security' || activeTab === 'email') && (
             <div className="mt-6 flex justify-end">
               <button
                 type="button"

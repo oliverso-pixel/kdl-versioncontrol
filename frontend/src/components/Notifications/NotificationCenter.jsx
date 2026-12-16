@@ -215,7 +215,8 @@ export default function NotificationCenter() {
           (d.notes && d.notes.toLowerCase().includes(q)) ||
           (d.device_model && d.device_model.toLowerCase().includes(q)) ||
           (d.department_code && d.department_code.toLowerCase().includes(q)) ||
-          (d.assigned_username && d.assigned_username.toLowerCase().includes(q))
+          ((d.assigned_display_name || d.assigned_username) &&
+            (d.assigned_display_name || d.assigned_username).toLowerCase().includes(q))
         );
       })
       .sort((a, b) => Number(b.is_online) - Number(a.is_online));
@@ -514,7 +515,7 @@ export default function NotificationCenter() {
                             <div className="text-[10px] text-slate-500 truncate font-mono">
                               {d.android_id}
                               {d.department_code ? ` · ${d.department_code}` : ''}
-                              {d.assigned_username ? ` · ${d.assigned_username}` : ''}
+                              {(d.assigned_display_name || d.assigned_username) ? ` · ${d.assigned_display_name || d.assigned_username}` : ''}
                             </div>
                           </div>
                         </div>
@@ -562,7 +563,7 @@ export default function NotificationCenter() {
                   <option value="">-- 請選擇用戶 --</option>
                   {users.map((u) => (
                     <option key={u.id} value={String(u.id)}>
-                      {u.username}{u.department_code ? ` (${u.department_code})` : ''} — {userDeviceCounts[u.id] || 0} 台綁定裝置
+                      {u.display_name || u.username}{u.department_code ? ` (${u.department_code})` : ''} — {userDeviceCounts[u.id] || 0} 台綁定裝置
                     </option>
                   ))}
                 </select>
@@ -897,7 +898,7 @@ export default function NotificationCenter() {
                       )}
                     </div>
                     <span>
-                      發送者：{item.sender_username || 'admin'} · {formatLocalTime(item.created_at)}
+                      發送者：{item.sender_display_name || item.sender_username || '系統管理員'} · {formatLocalTime(item.created_at)}
                     </span>
                   </div>
                 </div>
@@ -964,8 +965,8 @@ export default function NotificationCenter() {
                             </td>
                             <td className="py-2.5 px-3 text-slate-600">
                               <div>{row.department_name_zh || row.department_code || '未分配部門'}</div>
-                              {row.assigned_username && (
-                                <div className="text-[11px] text-violet-700">用戶：{row.assigned_username}</div>
+                              {(row.assigned_display_name || row.assigned_username) && (
+                                <div className="text-[11px] text-violet-700">用戶：{row.assigned_display_name || row.assigned_username}</div>
                               )}
                             </td>
                             <td className="py-2.5 px-3">
