@@ -268,7 +268,7 @@ async def start_screen_capture(
         session_id = f"screen_{android_id}_{int(get_hkt_now().timestamp()*1000)}"
         db_session = ScreenControlSession(
             device_id=device.id,
-            admin_user=token_payload.get("sub", "admin"),
+            admin_user=access.username or "admin",
             session_id=session_id,
             quality=quality,
             scale=scale,
@@ -281,7 +281,7 @@ async def start_screen_capture(
         "quality": quality,
         "scale": scale,
         "active": True,
-        "admin_user": token_payload.get("sub"),
+        "admin_user": access.username,
     }
     screen_stream_manager.set_session(android_id, session_info)
     await redis_manager.set_screen_session(android_id, session_info)
