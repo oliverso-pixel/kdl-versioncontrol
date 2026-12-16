@@ -15,6 +15,7 @@ from ..schemas.branch import Branch as BranchSchema, BranchCreate, BranchUpdate
 from ..schemas.version import Version as VersionSchema, VersionCreate, VersionUpdate
 from ..schemas.device import Device as DeviceSchema, DeviceCreate, DeviceUpdate, DeviceWithLogs
 from ..core.security import verify_token, calculate_file_hash
+from ..core.rbac import UserAccess, filter_devices_query, require_device_access, require_permission
 from ..core.system_settings import get_max_file_size_mb
 from ..core.utils import (
     ensure_directory_exists, get_hkt_now, hkt_naive_now,
@@ -32,7 +33,7 @@ router = APIRouter(prefix="/api/admin", tags=["Admin"])
 async def create_application(
     app_data: ApplicationCreate,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("store.manage")),
 ):
     """Create new application"""
     
@@ -62,7 +63,7 @@ async def list_applications(
     search: Optional[str] = None,
     is_active: Optional[bool] = None,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("store.view", "devices.view")),
 ):
     """List all applications with pagination"""
     query = db.query(Application)
@@ -86,7 +87,7 @@ async def update_application(
     app_id: int,
     app_data: ApplicationUpdate,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("store.manage")),
 ):
     """Update application"""
     app = db.query(Application).filter(Application.id == app_id).first()
@@ -113,7 +114,7 @@ async def delete_application(
     app_id: int,
     permanent: bool = Query(False, description="Permanently delete application"),
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("store.manage")),
 ):
     """Delete application (soft or hard delete)"""
     app = db.query(Application).filter(Application.id == app_id).first()
@@ -149,7 +150,7 @@ async def delete_application(
 async def create_branch(
     branch_data: BranchCreate,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("store.manage")),
 ):
     """Create new branch for application"""
     
@@ -191,7 +192,7 @@ async def list_branches(
     application_id: Optional[int] = None,
     is_active: Optional[bool] = None,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("store.view", "devices.view")),
 ):
     """List branches"""
     query = db.query(Branch)
@@ -210,7 +211,7 @@ async def update_branch(
     branch_id: int,
     branch_data: BranchUpdate,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("store.manage")),
 ):
     """Update branch"""
     branch = db.query(Branch).filter(Branch.id == branch_id).first()
@@ -409,7 +410,7 @@ async def delete_branch(
     permanent: bool = Query(False, description="Permanently delete branch"),
     delete_files: bool = Query(True, description="Also delete APK files of versions in this branch"),
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("store.manage")),
 ):
     """Delete branch (soft or hard delete)"""
     branch = db.query(Branch).filter(Branch.id == branch_id).first()
@@ -521,7 +522,7 @@ async def upload_apk(
     release_notes: Optional[str] = None,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("store.manage")),
 ):
     """Upload APK file and create version"""
     
@@ -665,7 +666,7 @@ async def list_versions(
     skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=1000),
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("store.view", "devices.view")),
 ):
     """List versions with optional filters"""
     query = db.query(Version).filter(Version.is_active == True)
@@ -684,7 +685,7 @@ async def update_version(
     version_id: int,
     version_data: VersionUpdate,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("store.manage")),
 ):
     """Update version metadata (such as force_update, min_supported_version, release_notes)."""
     version = db.query(Version).filter(Version.id == version_id).first()
@@ -753,7 +754,7 @@ async def delete_version(
     permanent: bool = Query(False, description="Permanently delete version"),
     delete_file: bool = Query(False, description="Also delete the APK file"),
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("store.manage")),
 ):
     """Delete version (soft or hard delete)"""
     version = db.query(Version).filter(Version.id == version_id).first()
@@ -820,8 +821,7 @@ async def get_device_details(
     include_apps: bool = Query(True, description="Include installed apps"),
     log_limit: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
-    
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("devices.view")),
 ):
     """Get device details with update history and installed apps"""
     
@@ -832,6 +832,7 @@ async def get_device_details(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Device not found"
         )
+    require_device_access(access, device)
     
     # 基本設備資訊
     device_dict = {
@@ -910,7 +911,7 @@ async def get_device_details(
 async def create_device(
     device_data: DeviceCreate,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("devices.edit")),
 ):
     """Manually create a device"""
     
@@ -947,12 +948,12 @@ async def list_devices(
     skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=1000),
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("devices.view", "dashboard.view")),
 ):
     """List devices with filters"""
     
     since_date = get_hkt_now() - timedelta(days=days)
-    query = db.query(Device)
+    query = filter_devices_query(db.query(Device), access)
     
     # Apply filters
     if is_active is not None:
@@ -988,7 +989,7 @@ async def get_device_details(
     include_logs: bool = Query(True, description="Include recent update logs"),
     log_limit: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("devices.view")),
 ):
     """Get device details with update history"""
     
@@ -999,6 +1000,7 @@ async def get_device_details(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Device not found"
         )
+    require_device_access(access, device)
     
     # Convert to dict to add extra fields
     device_dict = {
@@ -1052,7 +1054,7 @@ async def update_device(
     device_id: int,
     device_data: DeviceUpdate,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("devices.edit")),
 ):
     """Update device information"""
     
@@ -1063,6 +1065,7 @@ async def update_device(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Device not found"
         )
+    require_device_access(access, device)
     
     update_data = device_data.dict(exclude_unset=True)
 
@@ -1070,6 +1073,14 @@ async def update_device(
     if 'department_code' in update_data:
         raw_dept = update_data['department_code']
         normalized_dept = raw_dept.strip() if isinstance(raw_dept, str) and raw_dept.strip() else None
+        if access.data_scope == "department":
+            if normalized_dept is None or (
+                access.department_code and normalized_dept.lower() != access.department_code.lower()
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="權限不足，僅能指派至所屬部門",
+                )
         if normalized_dept is not None:
             dept_exists = db.query(Department).filter(Department.dept_code == normalized_dept).first()
             if not dept_exists:
@@ -1127,7 +1138,7 @@ async def delete_device(
     device_id: int,
     permanent: bool = Query(False, description="Permanently delete device and all logs"),
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("devices.edit")),
 ):
     """Delete device (soft or hard delete)"""
     
@@ -1138,6 +1149,7 @@ async def delete_device(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Device not found"
         )
+    require_device_access(access, device)
     
     if permanent:
         # Delete all related logs first
@@ -1159,7 +1171,7 @@ async def delete_device(
 async def activate_device(
     device_id: int,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("devices.edit")),
 ):
     """Reactivate a deactivated device"""
     
@@ -1170,6 +1182,7 @@ async def activate_device(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Device not found"
         )
+    require_device_access(access, device)
     
     device.is_active = True
     device.updated_at = get_hkt_now()
@@ -1182,19 +1195,19 @@ async def activate_device(
 async def get_device_statistics(
     days: int = Query(30, ge=1, le=365),
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("devices.view", "dashboard.view")),
 ):
     """Get device statistics summary"""
     
     since_date = get_hkt_now() - timedelta(days=days)
     
     # Total devices
-    total_devices = db.query(func.count(Device.id)).filter(
+    total_devices = filter_devices_query(db.query(func.count(Device.id)), access).filter(
         Device.is_active == True
     ).scalar()
     
     # Active devices (checked in period)
-    active_devices = db.query(func.count(Device.id)).filter(
+    active_devices = filter_devices_query(db.query(func.count(Device.id)), access).filter(
         and_(
             Device.is_active == True,
             Device.last_check_time >= since_date
@@ -1202,9 +1215,9 @@ async def get_device_statistics(
     ).scalar()
     
     # Device OS distribution
-    os_distribution = db.query(
-        Device.os_version,
-        func.count(Device.id).label('count')
+    os_distribution = filter_devices_query(
+        db.query(Device.os_version, func.count(Device.id).label('count')),
+        access,
     ).filter(
         and_(
             Device.is_active == True,
@@ -1213,9 +1226,9 @@ async def get_device_statistics(
     ).group_by(Device.os_version).all()
     
     # Device model distribution (top 10)
-    model_distribution = db.query(
-        Device.device_model,
-        func.count(Device.id).label('count')
+    model_distribution = filter_devices_query(
+        db.query(Device.device_model, func.count(Device.id).label('count')),
+        access,
     ).filter(
         and_(
             Device.is_active == True,
@@ -1226,7 +1239,7 @@ async def get_device_statistics(
     ).limit(10).all()
     
     # New devices in period
-    new_devices = db.query(func.count(Device.id)).filter(
+    new_devices = filter_devices_query(db.query(func.count(Device.id)), access).filter(
         Device.created_at >= since_date
     ).scalar()
     
@@ -1249,14 +1262,14 @@ async def get_device_statistics(
 async def bulk_deactivate_devices(
     days_inactive: int = Query(90, ge=30, le=365, description="Deactivate devices not seen in N days"),
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("devices.edit")),
 ):
     """Bulk deactivate inactive devices"""
     
     cutoff_date = get_hkt_now() - timedelta(days=days_inactive)
     
     # Update devices
-    affected = db.query(Device).filter(
+    affected = filter_devices_query(db.query(Device), access).filter(
         and_(
             Device.is_active == True,
             Device.last_check_time < cutoff_date
@@ -1264,7 +1277,7 @@ async def bulk_deactivate_devices(
     ).update({
         "is_active": False,
         "updated_at": get_hkt_now()
-    })
+    }, synchronize_session=False)
     
     db.commit()
     

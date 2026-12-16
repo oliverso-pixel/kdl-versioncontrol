@@ -2,6 +2,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Search, Smartphone, Battery, MapPin, Key, Cpu, RotateCcw, RefreshCw, DownloadCloud, Settings as SettingsIcon, History, Volume2, VolumeX, Edit, ShieldOff, Shield, Trash2, Power, Navigation, Clock, Lock, Wifi, Database, Building2, TrendingUp, User, Layers, Tag } from 'lucide-react';
 import api from '../../services/api';
+import AuthUser from '../../models/AuthUser';
 import DatePicker from "react-datepicker";
 import "react-datepicker/dist/react-datepicker.css";
 import L from "leaflet";
@@ -99,8 +100,14 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
 
   const [showScreenControl, setShowScreenControl] = useState(false);
 
-  // 重設鎖定畫面密碼 (Reset Lock Screen Password)：只有 superuser 可用，後端也會再檢查一次
-  const isSuperuser = localStorage.getItem('isSuperuser') === 'true';
+  const authUser = AuthUser.fromStorage();
+  const canEditDevice = authUser.hasPermission('devices.edit');
+  const canControlDevice = authUser.hasPermission('devices.control');
+  const canScreenControl = authUser.hasPermission('devices.screen');
+  const canSecurityOps = authUser.hasPermission('devices.security_ops');
+  const isSelfScoped = !authUser.isSuperuser && authUser.dataScope === 'self';
+  const isSuperuser = canSecurityOps;
+
   const [showResetPassword, setShowResetPassword] = useState(false);
   const [lockPasswordMode, setLockPasswordMode] = useState('set'); // 'set' | 'clear'
   const [newLockPassword, setNewLockPassword] = useState('');
@@ -859,17 +866,17 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
 
   // Reset Ready 取自每 10 秒刷新的清單，而不是開啟 Modal 當下的快照
   const resetReady = !!liveDevice?.reset_ready;
-  const canResetPassword = isOnline && resetReady && isSuperuser;
+  const canResetPassword = isOnline && resetReady && canSecurityOps;
   const resetPasswordBlockedReason =
-    !isSuperuser ? '只有超級管理員可以設定或重設密碼' :
+    !canSecurityOps ? '您的角色／部門未授權鎖屏密碼操作' :
     !isOnline ? '設備離線中' :
     !resetReady ? '尚未就緒：請確認裝置已為 Device Owner，且無密碼時請點「立即同步」，已有密碼時需解鎖一次' : '';
 
   // 「可否加密送出」同樣取自每 10 秒刷新的清單
   const canSeal = !!liveDevice?.can_seal;
-  const canSwitchWifi = isOnline && canSeal && isSuperuser;
+  const canSwitchWifi = isOnline && canSeal && canSecurityOps;
   const switchWifiBlockedReason =
-    !isSuperuser ? '只有超級管理員可以轉 Wi-Fi' :
+    !canSecurityOps ? '您的角色／部門未授權切換 Wi-Fi' :
     !isOnline ? '設備離線中' :
     !canSeal ? '尚未就緒：等設備下一次回報狀態（最多 5 分鐘，或 App 版本過舊）' : '';
 
@@ -894,17 +901,23 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
         <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
           <div>
             <h2 className="text-xl font-bold text-slate-900">裝置狀態總覽</h2>
-            <p className="text-xs text-slate-500 mt-0.5">快速檢視設備連線、所屬部門、Wi-Fi、電量走勢與遠端控制指令。</p>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {isSelfScoped
+                ? '目前顯示指派給您的裝置（唯讀檢視模式）。'
+                : '快速檢視設備連線、所屬部門、Wi-Fi、電量走勢與遠端控制指令。'}
+            </p>
           </div>
           <div className="flex flex-wrap gap-2 items-center">
-            <button
-              type="button"
-              onClick={() => { setApAnchorDraft(null); setShowApAnchorModal(true); }}
-              className="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-3 py-1 text-xs font-semibold text-indigo-700 transition"
-            >
-              <Layers className="w-3.5 h-3.5" />
-              Wi-Fi AP 樓層設定
-            </button>
+            {canEditDevice && (
+              <button
+                type="button"
+                onClick={() => { setApAnchorDraft(null); setShowApAnchorModal(true); }}
+                className="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-3 py-1 text-xs font-semibold text-indigo-700 transition"
+              >
+                <Layers className="w-3.5 h-3.5" />
+                Wi-Fi AP 樓層設定
+              </button>
+            )}
             <span className="inline-flex items-center rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-700">
               篩選顯示：{filteredDevices.length} / {allDevices.length}
             </span>
@@ -1112,41 +1125,45 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                onClick={() => {
-                  setEditFormData({
-                    id: device.id,
-                    device_model: device.device_model || '',
-                    notes: device.notes || '',
-                    department_code: device.department_code || '',
-                    assigned_user_id: device.assigned_user_id ? String(device.assigned_user_id) : '',
-                    imei: device.imei || '',
-                    serial_number: device.serial_number || '',
-                  });
-                  setShowEditModal(true);
-                }}
-                className="p-2 text-slate-600 hover:text-indigo-600 bg-slate-50 hover:bg-indigo-50 rounded-xl transition border border-slate-200 shadow-sm"
-                title="修改資訊與部門"
-              >
-                <Edit className="w-4 h-4" />
-              </button>
-              <button
-                onClick={() => handleToggleActive(device)}
-                className={`p-2 rounded-xl transition border ${device.is_active
-                  ? 'text-red-500 hover:bg-red-50 border-slate-200'
-                  : 'text-green-600 hover:bg-green-50 bg-slate-50 border-slate-200'
-                  }`}
-                title={device.is_active ? "停用設備" : "啟用設備"}
-              >
-                {device.is_active ? <ShieldOff className="w-4 h-4" /> : <Shield className="w-4 h-4" />}
-              </button>
-              <button
-                onClick={() => handleDeleteDevice(device)}
-                className="p-2 text-red-500 hover:text-red-700 hover:bg-red-50 bg-slate-50 border border-slate-200 rounded-xl transition"
-                title="刪除設備"
-              >
-                <Trash2 className="w-4 h-4" />
-              </button>
+              {canEditDevice && (
+                <>
+                  <button
+                    onClick={() => {
+                      setEditFormData({
+                        id: device.id,
+                        device_model: device.device_model || '',
+                        notes: device.notes || '',
+                        department_code: device.department_code || '',
+                        assigned_user_id: device.assigned_user_id ? String(device.assigned_user_id) : '',
+                        imei: device.imei || '',
+                        serial_number: device.serial_number || '',
+                      });
+                      setShowEditModal(true);
+                    }}
+                    className="p-2 text-slate-600 hover:text-indigo-600 bg-slate-50 hover:bg-indigo-50 rounded-xl transition border border-slate-200 shadow-sm"
+                    title="修改資訊與部門"
+                  >
+                    <Edit className="w-4 h-4" />
+                  </button>
+                  <button
+                    onClick={() => handleToggleActive(device)}
+                    className={`p-2 rounded-xl transition border ${device.is_active
+                      ? 'text-red-500 hover:bg-red-50 border-slate-200'
+                      : 'text-green-600 hover:bg-green-50 bg-slate-50 border-slate-200'
+                      }`}
+                    title={device.is_active ? "停用設備" : "啟用設備"}
+                  >
+                    {device.is_active ? <ShieldOff className="w-4 h-4" /> : <Shield className="w-4 h-4" />}
+                  </button>
+                  <button
+                    onClick={() => handleDeleteDevice(device)}
+                    className="p-2 text-red-500 hover:text-red-700 hover:bg-red-50 bg-slate-50 border border-slate-200 rounded-xl transition"
+                    title="刪除設備"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </>
+              )}
               <button
                 onClick={() => openDeviceDetails(device, 'control')}
                 className="text-center bg-indigo-600 hover:bg-indigo-700 text-white font-semibold px-3.5 py-2 rounded-xl text-xs transition shadow-sm active:scale-95"
@@ -1403,10 +1420,16 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
             <div className="p-5 sm:p-6 overflow-y-auto flex-1 bg-slate-50/80 space-y-5">
               {/* ===== TAB 1: 控制與部署 ===== */}
               {activeDeviceTab === 'control' && (
+                !canScreenControl && !canControlDevice && !canSecurityOps ? (
+                  <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm text-slate-600 shadow-sm">
+                    您目前為裝置唯讀權限，可切換至「已安裝 App & Config」、「指令紀錄」、「定位軌跡」、「室內定位」或「電量走勢」分頁查看設備資訊。
+                  </div>
+                ) : (
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
                   {/* 左側：遠端控制面板 */}
                   <div className="lg:col-span-7 space-y-4">
                     {/* 螢幕遠端控制焦點卡片 */}
+                    {canScreenControl && (
                     <div className="bg-gradient-to-r from-purple-600 to-indigo-600 rounded-2xl p-5 text-white shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                       <div>
                         <h4 className="font-bold text-base flex items-center gap-2">
@@ -1429,8 +1452,10 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                         {isOnline ? '啟動螢幕控制' : '設備離線中'}
                       </button>
                     </div>
+                    )}
 
                     {/* 系統與裝置控制 + 診斷與同步工具 */}
+                    {(canControlDevice || canSecurityOps) && (
                     <div className="bg-white p-5 rounded-2xl shadow-sm border border-slate-200 space-y-5">
                       <div className="flex justify-between items-center border-b border-slate-100 pb-2.5">
                         <h4 className="font-bold text-slate-800 text-sm">遠端指令 (MDM 控制)</h4>
@@ -1446,10 +1471,12 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                           系統與安全控制
                         </p>
                         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                          {canControlDevice && (
                           <button disabled={!isOnline} onClick={() => handleRemoteCommand('DC_restart')} className={`bg-red-50 text-red-700 hover:bg-red-100 p-3.5 rounded-2xl flex flex-col items-center justify-center border border-red-200 transition ${btnDisabledClass}`}>
                             <RotateCcw className="w-5 h-5 mb-1.5" />
                             <span className="text-xs font-semibold">重啟裝置</span>
                           </button>
+                          )}
 
                           <div className="flex flex-col items-stretch">
                             <button
@@ -1469,7 +1496,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                                 <span className="mt-1 text-[10px] leading-tight text-center text-gray-500">{resetPasswordBlockedReason}</span>
                               )}
                             </button>
-                            {isOnline && isSuperuser && !resetReady && (
+                            {isOnline && canSecurityOps && !resetReady && (
                               <button
                                 type="button"
                                 onClick={() => requestDeviceStatusRefresh(selectedDevice.android_id)}
@@ -1493,6 +1520,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                             )}
                           </button>
 
+                          {canControlDevice && (
                           <button
                             disabled={!isOnline}
                             onClick={() => handleRemoteCommand('DC_emergency_release', { secret: "5HVQIGH2zJHr6FTFnBoUEzzZi52ZU2dM" })}
@@ -1501,9 +1529,11 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                             <ShieldOff className="w-5 h-5 mb-1.5" />
                             <span className="text-xs font-semibold">緊急解除鎖定</span>
                           </button>
+                          )}
                         </div>
                       </div>
 
+                      {canControlDevice && (
                       <div>
                         <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2.5">
                           診斷、查詢與同步
@@ -1539,10 +1569,13 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                           </button>
                         </div>
                       </div>
+                      )}
                     </div>
+                    )}
                   </div>
 
                   {/* 右側：推送並安裝應用程式（支援指定版本） */}
+                  {canControlDevice && (
                   <div className="lg:col-span-5 bg-white p-5 rounded-2xl shadow-sm border border-slate-200 space-y-4">
                     <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
                       <h4 className="font-bold text-slate-800 text-sm flex items-center gap-2">
@@ -1665,7 +1698,9 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                       </button>
                     </div>
                   </div>
+                  )}
                 </div>
+                )
               )}
 
               {/* ===== TAB 2: 已安裝 App & Config ===== */}
@@ -1696,6 +1731,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                             </div>
                           </div>
 
+                          {canControlDevice && (
                           <div className="flex flex-wrap items-center gap-2 mt-3 pt-3 border-t border-slate-200">
                             <button
                               onClick={() => handleManageConfig(app.app_id)}
@@ -1714,6 +1750,7 @@ const DeviceMonitoringV2 = ({ initialSearch = '' }) => {
                               </button>
                             )}
                           </div>
+                          )}
 
                           {/* Config JSON 編輯區塊 */}
                           {editingConfigAppId === app.app_id && (

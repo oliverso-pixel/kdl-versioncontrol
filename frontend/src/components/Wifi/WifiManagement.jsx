@@ -4,6 +4,7 @@ import {
   AlertTriangle, CheckCircle2, XCircle, Clock, Eye, EyeOff, Lock, X, Info,
 } from 'lucide-react';
 import api from '../../services/api';
+import AuthUser from '../../models/AuthUser';
 
 const TEST_STATUS_META = {
   passed: {
@@ -46,7 +47,9 @@ const EMPTY_FORM = {
 };
 
 const WifiManagement = () => {
-  const isSuperuser = localStorage.getItem('isSuperuser') === 'true';
+  const authUser = AuthUser.fromStorage();
+  const canManageWifi = authUser.hasPermission('wifi.manage');
+  const isSuperuser = canManageWifi;
 
   const [profiles, setProfiles] = useState([]);
   const [devices, setDevices] = useState([]);
@@ -399,7 +402,7 @@ const WifiManagement = () => {
         {!isSuperuser && (
           <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800 flex items-center gap-2">
             <Lock className="w-4 h-4 shrink-0" />
-            您目前為一般管理員，僅可檢視 Wi-Fi 清單；新增、修改密碼、測試與發佈需超級管理員（Superuser）權限。
+            您目前僅具備 Wi-Fi 檢視權限；新增、修改密碼、測試與發佈需具備「管理與發佈 Wi-Fi (wifi.manage)」權限。
           </div>
         )}
 

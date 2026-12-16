@@ -1,8 +1,11 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Building2, Plus, Edit, Trash2, Search, RefreshCw, Smartphone, Users, AlertTriangle } from 'lucide-react';
 import api from '../../services/api';
+import AuthUser from '../../models/AuthUser';
 
 const DepartmentManagement = () => {
+  const authUser = AuthUser.fromStorage();
+  const canManageDepartments = authUser.hasPermission('departments.manage');
   const [departments, setDepartments] = useState([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
@@ -193,14 +196,20 @@ const DepartmentManagement = () => {
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             重新整理
           </button>
-          <button
-            type="button"
-            onClick={openCreateModal}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold shadow-sm transition"
-          >
-            <Plus className="w-4 h-4" />
-            新增部門
-          </button>
+          {canManageDepartments ? (
+            <button
+              type="button"
+              onClick={openCreateModal}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold shadow-sm transition"
+            >
+              <Plus className="w-4 h-4" />
+              新增部門
+            </button>
+          ) : (
+            <span className="px-3 py-1.5 rounded-xl bg-amber-50 text-amber-800 border border-amber-200 text-xs font-semibold">
+              唯讀檢視模式
+            </span>
+          )}
         </div>
       </div>
 
@@ -253,24 +262,28 @@ const DepartmentManagement = () => {
                       {dept.updated_at ? new Date(dept.updated_at).toLocaleString('zh-TW', { hour12: false }) : '—'}
                     </td>
                     <td className="px-5 py-3.5 whitespace-nowrap text-right">
-                      <div className="inline-flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => openEditModal(dept)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-indigo-50 hover:text-indigo-700 hover:border-indigo-200 text-xs font-semibold text-slate-700 transition"
-                        >
-                          <Edit className="w-3.5 h-3.5" />
-                          編輯
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openDeleteModal(dept)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-xs font-semibold text-red-600 transition"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          刪除
-                        </button>
-                      </div>
+                      {canManageDepartments ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(dept)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-indigo-50 hover:text-indigo-700 hover:border-indigo-200 text-xs font-semibold text-slate-700 transition"
+                          >
+                            <Edit className="w-3.5 h-3.5" />
+                            編輯
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openDeleteModal(dept)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-xs font-semibold text-red-600 transition"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            刪除
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="text-xs text-slate-400">僅檢視</span>
+                      )}
                     </td>
                   </tr>
                 ))}

@@ -15,7 +15,8 @@ from .api.v2 import websocket as v2_websocket
 from .api.v2 import version_check as v2_version_check
 from .api.v2 import screen_control as v2_screen_control
 from .api.v2 import mdm as v2_mdm
-from .api.v2 import auth as v2_auth, users as v2_users
+from .api.v2 import auth as v2_auth, users as v2_users, roles as v2_roles
+from .core.rbac import seed_rbac_defaults
 from .core.system_settings import get_max_file_size_mb, get_system_name
 from .core.utils import ensure_directory_exists, setup_logging, get_hkt_now
 from .core.redis_manager import redis_manager
@@ -157,6 +158,21 @@ try:
         ))
         conn.commit()
 
+        if not conn.execute(text("SHOW COLUMNS FROM admin_users LIKE 'dept_id'")).first():
+            conn.execute(text("ALTER TABLE admin_users ADD COLUMN dept_id INT NULL AFTER department_code"))
+            conn.commit()
+            logger.info("✅ Added column admin_users.dept_id")
+        if not conn.execute(text("SHOW INDEX FROM admin_users WHERE Key_name = 'idx_admin_users_dept_id'")).first():
+            conn.execute(text("ALTER TABLE admin_users ADD INDEX idx_admin_users_dept_id (dept_id)"))
+            conn.commit()
+        if not conn.execute(text("SHOW COLUMNS FROM admin_users LIKE 'role_id'")).first():
+            conn.execute(text("ALTER TABLE admin_users ADD COLUMN role_id INT NULL AFTER dept_id"))
+            conn.commit()
+            logger.info("✅ Added column admin_users.role_id")
+        if not conn.execute(text("SHOW INDEX FROM admin_users WHERE Key_name = 'idx_admin_users_role_id'")).first():
+            conn.execute(text("ALTER TABLE admin_users ADD INDEX idx_admin_users_role_id (role_id)"))
+            conn.commit()
+
         email_defaults = (
             ("email", "provider", "mailtrap_api", "郵件發送模式 (mailtrap_api / smtp)"),
             ("email", "smtp_server", "sandbox.smtp.mailtrap.io", "SMTP 伺服器位址"),
@@ -185,6 +201,13 @@ try:
                 conn.commit()
 except Exception as e:
     logger.warning(f"⚠️ Could not auto-ensure schema migrations: {e}")
+
+try:
+    with SessionLocal() as _seed_db:
+        seed_rbac_defaults(_seed_db)
+        logger.info("✅ Ensured RBAC default roles, policies, and user backfills")
+except Exception as e:
+    logger.warning(f"⚠️ Could not seed RBAC defaults: {e}")
 
 # Ensure directories exist
 ensure_directory_exists(settings.APK_STORAGE_PATH)
@@ -238,6 +261,7 @@ app.include_router(v2_websocket.router, prefix="/api/v2", tags=["WebSocket (V2)"
 
 app.include_router(v2_auth.router, prefix="/api/v2")
 app.include_router(v2_users.router, prefix="/api/v2")
+app.include_router(v2_roles.router, prefix="/api/v2")
 
 app.include_router(v2_screen_control.router, prefix="/api/v2")
 

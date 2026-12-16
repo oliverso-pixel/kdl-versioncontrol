@@ -18,3 +18,5 @@ class AdminUser(Base):
     app_id = Column(String(100), nullable=True)
     permission_level = Column(Integer, default=1)
     department_code = Column(String(100), nullable=True)
+    dept_id = Column(Integer, nullable=True, index=True)
+    role_id = Column(Integer, nullable=True, index=True)

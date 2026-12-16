@@ -50,8 +50,10 @@ def prepare_admin_command(command: dict, operator: dict, tablet: Optional[dict] 
     to_device = dict(command)
     is_sql_query = action == GET_APP_DATA_ACTION and command.get("query") == SQL_QUERY_NAME
 
-    if (action in SUPERUSER_ONLY_ACTIONS or is_sql_query) and not operator.get("is_superuser"):
-        raise CommandRejected(403, "Only a superuser can send this command")
+    if (action in SUPERUSER_ONLY_ACTIONS or is_sql_query) and not (
+        operator.get("is_superuser") or operator.get("allow_security_ops")
+    ):
+        raise CommandRejected(403, "您沒有執行此高風險裝置指令的權限")
 
     if is_sql_query:
         raw_sql = (command.get("query_arg") or "").strip()

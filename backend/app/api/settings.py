@@ -10,6 +10,7 @@ from ..models import SystemSetting, ApiKey
 from ..schemas.system_setting import SystemSetting as SystemSettingSchema, SystemSettingUpdate
 from ..schemas.api_key import ApiKey as ApiKeySchema, ApiKeyCreate
 from ..core.security import verify_token, generate_api_key
+from ..core.rbac import UserAccess, require_permission
 from ..core.utils import get_hkt_now, hkt_naive_now
 from ..core.system_settings import get_api_key_expiry_days, get_system_name, invalidate_settings_cache
 from ..core.email_service import DEFAULT_EMAIL_CONFIG, send_email
@@ -21,7 +22,7 @@ router = APIRouter(prefix="/api/admin", tags=["System Settings"])
 @router.get("/settings", response_model=dict)
 async def get_system_settings(
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("settings.view", "settings.manage")),
 ):
     """Get all system settings (with email secrets masked)."""
     settings = db.query(SystemSetting).all()
@@ -81,7 +82,7 @@ class EmailTestRequest(BaseModel):
 async def update_system_settings(
     settings_data: dict,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("settings.manage")),
 ):
     """Update system settings"""
     if not isinstance(settings_data, dict):
@@ -157,7 +158,7 @@ async def update_system_settings(
 async def test_email_settings(
     payload: EmailTestRequest,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("settings.manage")),
 ):
     """使用目前資料庫或表單傳入的暫存設定發送一封測試郵件"""
     to_email = (payload.to_email or "").strip()
@@ -200,7 +201,7 @@ async def test_email_settings(
 @router.get("/api-keys", response_model=List[ApiKeySchema])
 async def list_api_keys(
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("settings.view", "settings.manage")),
 ):
     """List all API keys"""
     keys = db.query(ApiKey).order_by(ApiKey.created_at.desc()).all()
@@ -210,7 +211,7 @@ async def list_api_keys(
 async def create_api_key(
     key_data: ApiKeyCreate,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("settings.manage")),
 ):
     """Create new API key"""
     
@@ -247,7 +248,7 @@ async def create_api_key(
 async def revoke_api_key(
     key_id: int,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("settings.manage")),
 ):
     """Revoke API key"""
     

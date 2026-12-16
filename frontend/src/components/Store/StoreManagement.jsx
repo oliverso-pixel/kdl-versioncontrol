@@ -1,9 +1,14 @@
 import React, { useState, useEffect } from 'react';
 import { Package, Plus, ChevronRight, Download, Edit, Trash2, UploadCloud, GitBranch } from 'lucide-react';
 import api from '../../services/api';
+import AuthUser from '../../models/AuthUser';
 import { API_BASE } from '../../utils/constants';
 
 const StoreManagement = () => {
+  const authUser = AuthUser.fromStorage();
+  const canManageStore = authUser.hasPermission('store.manage');
+  const canDownloadStore = authUser.hasPermission('store.download') || canManageStore;
+
   const [apps, setApps] = useState([]);
   const [selectedApp, setSelectedApp] = useState(null);
   const [appDetails, setAppDetails] = useState(null);
@@ -370,29 +375,38 @@ const fetchApps = async () => {
             <p className="text-gray-500 font-mono mt-1">{appDetails.app_id}</p>
             <p className="text-gray-700 mt-4 max-w-2xl">{appDetails.description}</p>
           </div>
-          <div className="flex gap-2">
-            <button 
-              onClick={() => {
-                setIsEditingApp(true);
-                setAppFormData({ 
-                  app_id: appDetails.app_id, 
-                  name: appDetails.name, 
-                  description: appDetails.description, 
-                  default_config: appDetails.default_config ? JSON.stringify(appDetails.default_config, null, 2) : '{}' 
-                });
-                setShowAppModal(true);
-              }}
-              className="bg-gray-100 text-gray-700 hover:bg-gray-200 px-4 py-2 rounded flex items-center transition"
-            >
-              <Edit className="w-4 h-4 mr-2"/> 修改資訊
-            </button>
-            {appDetails.app_id !== 'com.kowloondairy.mdmapp' && (
-              <button 
-                onClick={handleDeleteApp}
-                className="bg-red-50 text-red-600 hover:bg-red-100 px-4 py-2 rounded flex items-center transition"
-              >
-                <Trash2 className="w-4 h-4 mr-2"/> 刪除程式
-              </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {!canManageStore && (
+              <span className="px-3 py-1.5 rounded-xl bg-amber-50 text-amber-800 border border-amber-200 text-xs font-semibold">
+                唯讀檢視與下載模式
+              </span>
+            )}
+            {canManageStore && (
+              <>
+                <button 
+                  onClick={() => {
+                    setIsEditingApp(true);
+                    setAppFormData({ 
+                      app_id: appDetails.app_id, 
+                      name: appDetails.name, 
+                      description: appDetails.description, 
+                      default_config: appDetails.default_config ? JSON.stringify(appDetails.default_config, null, 2) : '{}' 
+                    });
+                    setShowAppModal(true);
+                  }}
+                  className="bg-gray-100 text-gray-700 hover:bg-gray-200 px-4 py-2 rounded flex items-center transition"
+                >
+                  <Edit className="w-4 h-4 mr-2"/> 修改資訊
+                </button>
+                {appDetails.app_id !== 'com.kowloondairy.mdmapp' && (
+                  <button 
+                    onClick={handleDeleteApp}
+                    className="bg-red-50 text-red-600 hover:bg-red-100 px-4 py-2 rounded flex items-center transition"
+                  >
+                    <Trash2 className="w-4 h-4 mr-2"/> 刪除程式
+                  </button>
+                )}
+              </>
             )}
           </div>
         </div>
@@ -400,14 +414,16 @@ const fetchApps = async () => {
         {/* 版本與分支管理區 */}
         <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
           <h3 className="text-xl font-bold text-slate-900">發布頻道與版本</h3>
-          <div className="flex gap-2">
-            <button onClick={() => setShowBranchModal(true)} className="bg-white border border-indigo-600 text-indigo-600 hover:bg-indigo-50 px-4 py-2 rounded-xl flex items-center text-sm font-semibold transition">
-              <GitBranch className="w-4 h-4 mr-2"/> 新增頻道 (Branch)
-            </button>
-            <button onClick={() => setShowVersionModal(true)} className="bg-indigo-600 text-white hover:bg-indigo-700 px-4 py-2 rounded-xl flex items-center text-sm font-semibold shadow-sm transition">
-              <UploadCloud className="w-4 h-4 mr-2"/> 發布新版本 (APK)
-            </button>
-          </div>
+          {canManageStore && (
+            <div className="flex gap-2">
+              <button onClick={() => setShowBranchModal(true)} className="bg-white border border-indigo-600 text-indigo-600 hover:bg-indigo-50 px-4 py-2 rounded-xl flex items-center text-sm font-semibold transition">
+                <GitBranch className="w-4 h-4 mr-2"/> 新增頻道 (Branch)
+              </button>
+              <button onClick={() => setShowVersionModal(true)} className="bg-indigo-600 text-white hover:bg-indigo-700 px-4 py-2 rounded-xl flex items-center text-sm font-semibold shadow-sm transition">
+                <UploadCloud className="w-4 h-4 mr-2"/> 發布新版本 (APK)
+              </button>
+            </div>
+          )}
         </div>
         
         {(!appDetails.branches || appDetails.branches.length === 0) ? (
@@ -426,12 +442,14 @@ const fetchApps = async () => {
                 </h4>
                 <p className="text-sm text-gray-500 mt-1">{b.description}</p>
               </div>
-              <button
-                onClick={() => openDeleteBranchModal(b)}
-                className="bg-red-50 text-red-600 border border-red-200 hover:bg-red-100 px-3 py-1.5 rounded flex items-center text-sm transition"
-              >
-                <Trash2 className="w-4 h-4 mr-1.5" /> 永久刪除頻道
-              </button>
+              {canManageStore && (
+                <button
+                  onClick={() => openDeleteBranchModal(b)}
+                  className="bg-red-50 text-red-600 border border-red-200 hover:bg-red-100 px-3 py-1.5 rounded flex items-center text-sm transition"
+                >
+                  <Trash2 className="w-4 h-4 mr-1.5" /> 永久刪除頻道
+                </button>
+              )}
             </div>
             
             {b.latest_version ? (
@@ -455,7 +473,7 @@ const fetchApps = async () => {
                     )}
                   </div>
                   <div className="flex gap-2 flex-wrap justify-end">
-                    {b.latest_version.is_scheduled_pending && b.latest_version.id && (
+                    {canManageStore && b.latest_version.is_scheduled_pending && b.latest_version.id && (
                       <button
                         onClick={async () => {
                           if (!window.confirm(`確定要取消 ${b.latest_version.version_name} (code ${b.latest_version.version_code}) 的定時發布嗎？
@@ -473,14 +491,16 @@ const fetchApps = async () => {
                         取消定時發布
                       </button>
                     )}
-                    <button 
-                      onClick={() => window.open(`${API_BASE}${b.latest_version.download_url}`, '_blank')} 
-                      className="bg-blue-600 text-white hover:bg-blue-700 px-3 py-2 rounded flex items-center shadow-sm transition text-sm"
-                    >
-                      <Download className="w-4 h-4 mr-1"/> 下載 APK 檔案
-                    </button>
+                    {canDownloadStore && (
+                      <button 
+                        onClick={() => window.open(`${API_BASE}${b.latest_version.download_url}`, '_blank')} 
+                        className="bg-blue-600 text-white hover:bg-blue-700 px-3 py-2 rounded flex items-center shadow-sm transition text-sm"
+                      >
+                        <Download className="w-4 h-4 mr-1"/> 下載 APK 檔案
+                      </button>
+                    )}
 
-                    {appDetails.app_id === 'com.kowloondairy.mdmapp' && (
+                    {canManageStore && appDetails.app_id === 'com.kowloondairy.mdmapp' && (
                       <button 
                         onClick={(e) => {
                           e.stopPropagation();
@@ -500,23 +520,27 @@ const fetchApps = async () => {
                       {expandedHistory[b.branch_name] ? '隱藏歷史紀錄' : '歷史版本紀錄'}
                     </button>
 
-                    <button
-                      onClick={() => openForceUpdateModal(b.latest_version, b.branch_name, true)}
-                      className={`px-3 py-2 rounded border transition text-sm ${
-                        b.latest_version.force_update
-                          ? 'bg-amber-50 text-amber-700 border-amber-300 hover:bg-amber-100'
-                          : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-100'
-                      }`}
-                    >
-                      {b.latest_version.force_update ? '關閉強制更新' : '設為強制更新'}
-                    </button>
+                    {canManageStore && (
+                      <button
+                        onClick={() => openForceUpdateModal(b.latest_version, b.branch_name, true)}
+                        className={`px-3 py-2 rounded border transition text-sm ${
+                          b.latest_version.force_update
+                            ? 'bg-amber-50 text-amber-700 border-amber-300 hover:bg-amber-100'
+                            : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-100'
+                        }`}
+                      >
+                        {b.latest_version.force_update ? '關閉強制更新' : '設為強制更新'}
+                      </button>
+                    )}
 
-                    <button
-                      onClick={() => openDeleteVersionModal(b.latest_version, b.branch_name)}
-                      className="bg-red-50 text-red-600 border border-red-200 hover:bg-red-100 px-3 py-2 rounded flex items-center transition text-sm"
-                    >
-                      <Trash2 className="w-4 h-4 mr-1"/> 永久刪除版本
-                    </button>
+                    {canManageStore && (
+                      <button
+                        onClick={() => openDeleteVersionModal(b.latest_version, b.branch_name)}
+                        className="bg-red-50 text-red-600 border border-red-200 hover:bg-red-100 px-3 py-2 rounded flex items-center transition text-sm"
+                      >
+                        <Trash2 className="w-4 h-4 mr-1"/> 永久刪除版本
+                      </button>
+                    )}
                   </div>
                 </div>
                 <div className="bg-white p-3 rounded border text-sm text-gray-700 whitespace-pre-wrap font-mono">
@@ -562,7 +586,7 @@ const fetchApps = async () => {
                               <td className="px-4 py-2 min-w-[200px] whitespace-pre-wrap">{vh.release_notes || '-'}</td>
                               <td className="px-4 py-2 whitespace-nowrap text-right">
                                 <div className="inline-flex items-center gap-2">
-                                  {vh.download_url && (
+                                  {canDownloadStore && vh.download_url && (
                                     <button
                                       onClick={() => window.open(`${API_BASE}${vh.download_url}`, '_blank')}
                                       className="text-blue-600 hover:text-blue-800 px-2 py-1 rounded border border-blue-200 bg-blue-50 hover:bg-blue-100 text-xs inline-flex items-center transition"
@@ -571,24 +595,28 @@ const fetchApps = async () => {
                                       <Download className="w-3.5 h-3.5 mr-1"/> 下載
                                     </button>
                                   )}
-                                  <button
-                                    onClick={() => openForceUpdateModal(vh, b.branch_name, false)}
-                                    className={`px-2 py-1 rounded border text-xs inline-flex items-center transition ${
-                                      vh.force_update
-                                        ? 'text-amber-700 border-amber-300 bg-amber-50 hover:bg-amber-100'
-                                        : 'text-gray-700 border-gray-300 bg-white hover:bg-gray-100'
-                                    }`}
-                                    title={vh.force_update ? '關閉強制更新標記' : '標記為強制更新版本'}
-                                  >
-                                    {vh.force_update ? '關閉強制' : '設為強制'}
-                                  </button>
-                                  <button
-                                    onClick={() => openDeleteVersionModal(vh, b.branch_name)}
-                                    className="text-red-600 hover:text-red-800 px-2 py-1 rounded border border-red-200 bg-red-50 hover:bg-red-100 text-xs inline-flex items-center transition"
-                                    title="永久刪除此版本"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5 mr-1"/> 永久刪除
-                                  </button>
+                                  {canManageStore && (
+                                    <button
+                                      onClick={() => openForceUpdateModal(vh, b.branch_name, false)}
+                                      className={`px-2 py-1 rounded border text-xs inline-flex items-center transition ${
+                                        vh.force_update
+                                          ? 'text-amber-700 border-amber-300 bg-amber-50 hover:bg-amber-100'
+                                          : 'text-gray-700 border-gray-300 bg-white hover:bg-gray-100'
+                                      }`}
+                                      title={vh.force_update ? '關閉強制更新標記' : '標記為強制更新版本'}
+                                    >
+                                      {vh.force_update ? '關閉強制' : '設為強制'}
+                                    </button>
+                                  )}
+                                  {canManageStore && (
+                                    <button
+                                      onClick={() => openDeleteVersionModal(vh, b.branch_name)}
+                                      className="text-red-600 hover:text-red-800 px-2 py-1 rounded border border-red-200 bg-red-50 hover:bg-red-100 text-xs inline-flex items-center transition"
+                                      title="永久刪除此版本"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5 mr-1"/> 永久刪除
+                                    </button>
+                                  )}
                                 </div>
                               </td>
                             </tr>
@@ -1069,18 +1097,28 @@ const fetchApps = async () => {
       <div className="flex flex-wrap justify-between items-center gap-4 bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
         <div>
           <h2 className="text-xl font-bold text-slate-900">應用程式目錄</h2>
-          <p className="text-xs text-slate-500 mt-0.5">點擊卡片管理各應用程式的發布頻道、強制更新與預設配置</p>
+          <p className="text-xs text-slate-500 mt-0.5">
+            {canManageStore
+              ? '點擊卡片管理各應用程式的發布頻道、強制更新與預設配置'
+              : '點擊卡片檢視應用程式資訊與下載 APK（僅授權管理部門可編輯／上傳）'}
+          </p>
         </div>
-        <button 
-          onClick={() => {
-            setIsEditingApp(false);
-            setAppFormData({ app_id: '', name: '', description: '', default_config: '{}' });
-            setShowAppModal(true);
-          }}
-          className="bg-indigo-600 text-white px-4 py-2.5 rounded-xl flex items-center shadow-sm hover:bg-indigo-700 transition font-semibold text-sm"
-        >
-          <Plus className="w-4 h-4 mr-2"/> 新增應用程式
-        </button>
+        {canManageStore ? (
+          <button 
+            onClick={() => {
+              setIsEditingApp(false);
+              setAppFormData({ app_id: '', name: '', description: '', default_config: '{}' });
+              setShowAppModal(true);
+            }}
+            className="bg-indigo-600 text-white px-4 py-2.5 rounded-xl flex items-center shadow-sm hover:bg-indigo-700 transition font-semibold text-sm"
+          >
+            <Plus className="w-4 h-4 mr-2"/> 新增應用程式
+          </button>
+        ) : (
+          <span className="px-3 py-1.5 rounded-xl bg-amber-50 text-amber-800 border border-amber-200 text-xs font-semibold">
+            唯讀檢視與下載模式
+          </span>
+        )}
       </div>
       
       {apps.length === 0 ? (
@@ -1100,7 +1138,7 @@ const fetchApps = async () => {
               
               <div className="w-full bg-slate-50 border border-slate-200/80 rounded-xl p-3 text-xs text-slate-600 flex justify-between items-center">
                 <span className="font-medium">包含 {app.branches_summary.length} 個頻道</span>
-                <span className="text-indigo-600 font-semibold flex items-center group-hover:text-indigo-800">管理 <ChevronRight className="w-4 h-4 ml-1"/></span>
+                <span className="text-indigo-600 font-semibold flex items-center group-hover:text-indigo-800">{canManageStore ? '管理' : '檢視與下載'} <ChevronRight className="w-4 h-4 ml-1"/></span>
               </div>
             </div>
           ))}

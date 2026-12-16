@@ -190,7 +190,7 @@ const UserProfileSettings = () => {
               </h2>
               <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold border ${roleBadge.cls}`}>
                 <Shield className="w-3.5 h-3.5" />
-                {roleBadge.label}
+                {profile?.role_name_zh || roleBadge.label}
               </span>
               {profile?.department_code && (
                 <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-sky-50 text-sky-700 border border-sky-200">

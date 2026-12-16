@@ -4,6 +4,7 @@ import {
   Mail, Send, CheckCircle2, AlertCircle, Eye, EyeOff,
 } from 'lucide-react';
 import api from '../../services/api';
+import AuthUser from '../../models/AuthUser';
 import { formatDateTime } from '../../utils/date';
 import DatabaseManagementPanel from './DatabaseManagementPanel';
 
@@ -74,7 +75,12 @@ const mergeSettings = (raw) => ({
 });
 
 const SystemSettings = () => {
-  const [activeTab, setActiveTab] = useState('general');
+  const authUser = AuthUser.fromStorage();
+  const canViewSettings = authUser.hasAnyPermission(['settings.view', 'settings.manage']);
+  const canManageSettings = authUser.hasPermission('settings.manage');
+  const canViewDb = authUser.hasAnyPermission(['database.view', 'database.manage']);
+
+  const [activeTab, setActiveTab] = useState(canViewSettings ? 'general' : 'database');
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
   const [apiMeta, setApiMeta] = useState({ env: null, is_prod: false });
   const [saving, setSaving] = useState(false);
@@ -86,7 +92,9 @@ const SystemSettings = () => {
   const [emailTestResult, setEmailTestResult] = useState(null);
 
   useEffect(() => {
-    fetchSettings();
+    if (canViewSettings) {
+      fetchSettings();
+    }
     api.getMeta()
       .then((meta) => { if (meta) setApiMeta(meta); })
       .catch(() => {});
@@ -168,11 +176,13 @@ const SystemSettings = () => {
   };
 
   const tabs = [
-    { id: 'general', name: '一般與同步設定', icon: Settings },
-    { id: 'security', name: '安全設定', icon: Shield },
-    { id: 'email', name: '郵件 / SMTP 設定', icon: Mail },
-    { id: 'api', name: 'API 金鑰管理', icon: Key },
-    { id: 'database', name: '資料庫管理', icon: Database },
+    ...(canViewSettings ? [
+      { id: 'general', name: '一般與同步設定', icon: Settings },
+      { id: 'security', name: '安全設定', icon: Shield },
+      { id: 'email', name: '郵件 / SMTP 設定', icon: Mail },
+      { id: 'api', name: 'API 金鑰管理', icon: Key },
+    ] : []),
+    ...(canViewDb ? [{ id: 'database', name: '資料庫管理', icon: Database }] : []),
   ];
 
   const isProdEnv = apiMeta.is_prod || apiMeta.env === 'pro';
@@ -706,7 +716,7 @@ const SystemSettings = () => {
 
           {/* API 金鑰管理 */}
           {activeTab === 'api' && (
-            <ApiKeyManagement expiryDays={settings.security.api_key_expiry} />
+            <ApiKeyManagement expiryDays={settings.security.api_key_expiry} canManage={canManageSettings} />
           )}
 
           {/* 資料庫管理 */}
@@ -714,8 +724,8 @@ const SystemSettings = () => {
             <DatabaseManagementPanel />
           )}
 
-          {/* 保存按鈕：僅在一般設定、安全設定與郵件設定分頁顯示 */}
-          {(activeTab === 'general' || activeTab === 'security' || activeTab === 'email') && (
+          {/* 保存按鈕：僅在一般設定、安全設定與郵件設定分頁且具管理權限時顯示 */}
+          {canManageSettings && (activeTab === 'general' || activeTab === 'security' || activeTab === 'email') && (
             <div className="mt-6 flex justify-end">
               <button
                 type="button"
@@ -735,7 +745,7 @@ const SystemSettings = () => {
 };
 
 // API 金鑰管理子元件
-const ApiKeyManagement = ({ expiryDays = 30 }) => {
+const ApiKeyManagement = ({ expiryDays = 30, canManage = true }) => {
   const [apiKeys, setApiKeys] = useState([]);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newKeyName, setNewKeyName] = useState('');
@@ -788,14 +798,16 @@ const ApiKeyManagement = ({ expiryDays = 30 }) => {
               新建立金鑰預設效期：{expiryDays > 0 ? `${expiryDays} 天` : '永不過期'}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setShowCreateModal(true)}
-            className="inline-flex items-center px-3 py-1.5 border border-transparent text-xs font-medium rounded-xl text-white bg-indigo-600 hover:bg-indigo-700"
-          >
-            <Plus className="h-4 w-4 mr-1" />
-            新增金鑰
-          </button>
+          {canManage && (
+            <button
+              type="button"
+              onClick={() => setShowCreateModal(true)}
+              className="inline-flex items-center px-3 py-1.5 border border-transparent text-xs font-medium rounded-xl text-white bg-indigo-600 hover:bg-indigo-700"
+            >
+              <Plus className="h-4 w-4 mr-1" />
+              新增金鑰
+            </button>
+          )}
         </div>
 
         <div className="space-y-4">
@@ -817,7 +829,7 @@ const ApiKeyManagement = ({ expiryDays = 30 }) => {
                     已撤銷
                   </span>
                 )}
-                {key.is_active && (
+                {canManage && key.is_active && (
                   <button
                     type="button"
                     onClick={() => handleRevokeKey(key.id)}

@@ -1,17 +1,36 @@
-import React, { useState, useEffect } from 'react';
-import { Plus, Trash2, Shield, Mail, Clock, Unlock, Lock, ShieldAlert, ChevronDown, Settings } from 'lucide-react';
+import React, { useState, useEffect, useMemo } from 'react';
+import { Plus, Trash2, Shield, Mail, Clock, Unlock, Lock, ChevronDown, Settings, Edit3, Users, Layers } from 'lucide-react';
 import api from '../../services/api';
+import AuthUser from '../../models/AuthUser';
 import { formatDateTime } from '../../utils/date';
+import RolePermissionManager from './RolePermissionManager';
+
+const SCOPE_SHORT_LABELS = {
+  all: '全公司',
+  department: '本部門',
+  self: '僅本人',
+};
 
 const UserManagement = () => {
-  const currentUserId = localStorage.getItem('userId');
-  const isSuperuser = localStorage.getItem('isSuperuser') === 'true';
-  const departmentCode = localStorage.getItem('departmentCode');
-  const permissionLevel = parseInt(localStorage.getItem('permissionLevel') || '1', 10);
-  const hasManagePermission = isSuperuser || permissionLevel >= 3;
+  const authUser = AuthUser.fromStorage();
+  const currentUserId = authUser.userId;
+  const isSuperuser = authUser.isSuperuser || authUser.roleCode === 'superadmin';
+  const myDeptId = authUser.deptId;
+  const departmentCode = authUser.departmentCode;
+  const myRank = authUser.roleRank;
+  const myDataScope = authUser.dataScope;
+
+  const canViewUsers = authUser.hasPermission('users.view');
+  const hasManagePermission = authUser.hasPermission('users.manage');
+  const hasDeletePermission = authUser.hasPermission('users.delete');
+  const canManageRoles = authUser.hasPermission('roles.manage');
+
   const isCurrentUser = (id) => String(currentUserId) === String(id);
   const getDisplayName = (u) => (u?.display_name || '').trim() || u?.username || '';
+
+  const [activeSubTab, setActiveSubTab] = useState(canViewUsers ? 'users' : 'roles');
   const [users, setUsers] = useState([]);
+  const [roles, setRoles] = useState([]);
   const [searchTerm, setSearchTerm] = useState('');
   const [loading, setLoading] = useState(true);
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -20,10 +39,9 @@ const UserManagement = () => {
     display_name: '',
     password: '',
     email: '',
-    is_superuser: false,
+    role_id: '',
     app_id: [],
-    permission_level: 2,
-    dept_code: departmentCode
+    dept_id: myDeptId ? String(myDeptId) : '',
   });
   const [apps, setApps] = useState([]);
   const [isAppMenuOpen, setIsAppMenuOpen] = useState(false);
@@ -33,20 +51,50 @@ const UserManagement = () => {
   const [editingUser, setEditingUser] = useState(null);
   const [selectedAppIds, setSelectedAppIds] = useState([]);
 
+  // Edit Role/Dept Modal
+  const [editingProfileUser, setEditingProfileUser] = useState(null);
+  const [editRoleDeptForm, setEditRoleDeptForm] = useState({
+    display_name: '',
+    role_id: '',
+    dept_id: '',
+  });
+  const [savingRoleDept, setSavingRoleDept] = useState(false);
+
   useEffect(() => {
-    fetchUsers();
+    if (canViewUsers) {
+      fetchUsers();
+    } else {
+      setLoading(false);
+    }
     fetchStoreApps();
     fetchDepartments();
+    fetchRoles();
   }, []);
 
   const fetchUsers = async () => {
     try {
       const data = await api.getUsers();
-      setUsers(data);
+      setUsers(Array.isArray(data) ? data : []);
     } catch (err) {
       console.error('Failed to fetch users:', err);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const fetchRoles = async () => {
+    try {
+      const data = await api.getRoles();
+      const list = Array.isArray(data) ? data : [];
+      setRoles(list);
+      const assignable = list.filter((r) => r.is_active && (isSuperuser ? true : r.rank < myRank));
+      const defaultRole = assignable.find((r) => r.code === 'staff') || assignable[0];
+      if (defaultRole) {
+        setNewUser((prev) => (prev.role_id ? prev : { ...prev, role_id: String(defaultRole.id) }));
+      }
+    } catch (err) {
+      console.error('Failed to fetch roles:', err);
+      setRoles([]);
     }
   };
 
@@ -72,6 +120,16 @@ const UserManagement = () => {
     }
   };
 
+  const assignableRoles = useMemo(
+    () => roles.filter((r) => r.is_active && (isSuperuser ? true : r.rank < myRank)),
+    [roles, isSuperuser, myRank]
+  );
+
+  const selectedCreateRole = useMemo(
+    () => roles.find((r) => String(r.id) === String(newUser.role_id)) || null,
+    [roles, newUser.role_id]
+  );
+
   const handleCreateUser = async (e) => {
     e.preventDefault();
 
@@ -85,13 +143,14 @@ const UserManagement = () => {
       return;
     }
 
-    if (!newUser.is_superuser && (!newUser.app_id || String(newUser.app_id).trim().length === 0)) {
-      alert('請至少選擇一個所屬 App 專案！');
+    if (!newUser.role_id) {
+      alert('請選擇階級角色！');
       return;
     }
 
-    if (!newUser.is_superuser && !newUser.dept_code) {
-      alert('請選擇部門代碼！');
+    const targetIsSuper = selectedCreateRole?.code === 'superadmin';
+    if (!targetIsSuper && myDataScope !== 'department' && !newUser.dept_id && !departmentCode) {
+      alert('請選擇所屬部門！');
       return;
     }
 
@@ -102,9 +161,30 @@ const UserManagement = () => {
     }
 
     try {
-      await api.createUser(newUser);
+      const payload = {
+        username: newUser.username.trim(),
+        display_name: (newUser.display_name || '').trim() || newUser.username.trim(),
+        password: newUser.password,
+        email: newUser.email.trim(),
+        role_id: Number(newUser.role_id),
+        dept_id: targetIsSuper
+          ? null
+          : (newUser.dept_id ? Number(newUser.dept_id) : (myDeptId ? Number(myDeptId) : null)),
+        dept_code: targetIsSuper ? null : departmentCode,
+        app_id: newUser.app_id || [],
+      };
+      await api.createUser(payload);
       setShowCreateModal(false);
-      setNewUser({ username: '', display_name: '', password: '', email: '', is_superuser: false, dept_code: '', app_id: [], permission_level: 2 });
+      const defaultRole = assignableRoles.find((r) => r.code === 'staff') || assignableRoles[0];
+      setNewUser({
+        username: '',
+        display_name: '',
+        password: '',
+        email: '',
+        role_id: defaultRole ? String(defaultRole.id) : '',
+        dept_id: myDeptId ? String(myDeptId) : '',
+        app_id: [],
+      });
       fetchUsers();
       alert('使用者建立成功');
     } catch (err) {
@@ -220,21 +300,49 @@ const UserManagement = () => {
     );
   };
 
-  const getUserPermissionLevel = (user) => Number(user.permission_level ?? 0);
+  const getUserRank = (user) => Number(user.role_rank ?? (user.is_superuser ? 100 : (user.permission_level >= 3 ? 70 : (user.permission_level === 2 ? 50 : 10))));
 
   const canManageTargetUser = (user) => {
-    if (!hasManagePermission || isCurrentUser(user.id) || user.is_superuser) return false;
-    if (isSuperuser) return true;
-    return permissionLevel > getUserPermissionLevel(user);
+    if (!hasManagePermission || isCurrentUser(user.id)) return false;
+    if (isSuperuser) return !user.is_superuser;
+    if (user.is_superuser) return false;
+    return myRank > getUserRank(user);
   };
 
-  const canEditUserAppPermissions = (user) =>
-    isSuperuser || (permissionLevel >= 3 && permissionLevel > getUserPermissionLevel(user));
+  const canEditUserAppPermissions = (user) => canManageTargetUser(user);
 
-  const canToggleUserActive = (user) => canEditUserAppPermissions(user);
+  const canToggleUserActive = (user) => canManageTargetUser(user);
 
-  const canChangeUserPermission = (user) =>
-    isSuperuser || (permissionLevel >= 3 && permissionLevel > getUserPermissionLevel(user));
+  const openEditRoleDeptModal = (user) => {
+    setEditingProfileUser(user);
+    setEditRoleDeptForm({
+      display_name: getDisplayName(user),
+      role_id: user.role_id ? String(user.role_id) : '',
+      dept_id: user.dept_id ? String(user.dept_id) : '',
+    });
+  };
+
+  const handleSaveRoleDept = async (e) => {
+    e.preventDefault();
+    if (!editingProfileUser) return;
+    setSavingRoleDept(true);
+    try {
+      const selectedRole = roles.find((r) => String(r.id) === String(editRoleDeptForm.role_id));
+      const targetIsSuper = selectedRole?.code === 'superadmin';
+      await api.updateUserRoleDept(editingProfileUser.id, {
+        display_name: (editRoleDeptForm.display_name || '').trim() || getDisplayName(editingProfileUser),
+        role_id: editRoleDeptForm.role_id ? Number(editRoleDeptForm.role_id) : undefined,
+        dept_id: targetIsSuper ? null : (editRoleDeptForm.dept_id ? Number(editRoleDeptForm.dept_id) : null),
+      });
+      setEditingProfileUser(null);
+      await fetchUsers();
+      alert('已成功更新帳號階級與部門設定');
+    } catch (err) {
+      alert(`更新失敗：${err?.response?.data?.detail || err?.message || '請稍後再試'}`);
+    } finally {
+      setSavingRoleDept(false);
+    }
+  };
 
   const handleSavePermissions = async () => {
     if (!editingUser) return;
@@ -337,36 +445,31 @@ const UserManagement = () => {
                   />
                 </div>
 
-                {isSuperuser ? (
-                  <div className="mt-4 flex items-center">
-                    <input
-                      id="is_superuser"
-                      type="checkbox"
-                      className="h-4 w-4 text-indigo-600 focus:ring-indigo-500 border-gray-300 rounded"
-                      checked={newUser.is_superuser || false}
-                      onChange={(e) => {
-                        const isChecked = e.target.checked;
-                        setNewUser({
-                          ...newUser,
-                          is_superuser: isChecked,
-                          ...(isChecked ? { app_id: [], permission_level: 3, dept_code: '' } : { app_id: [], permission_level: 2 })
-                        });
-                      }}
-                    />
-                    <label htmlFor="is_superuser" className="ml-2 block text-sm text-gray-900 font-medium">
-                      設定為超級管理員 (Superuser)
-                    </label>
-                  </div>
-                ) : (
-                  <input type="hidden" value="false" />
-                )}
+                <div>
+                  <label className="block text-sm font-medium text-gray-700">
+                    階級角色 (Role) <span className="text-red-500">*</span>
+                  </label>
+                  <select
+                    required
+                    className="form-select mt-1"
+                    value={newUser.role_id}
+                    onChange={(e) => setNewUser({ ...newUser, role_id: e.target.value })}
+                  >
+                    <option value="">-- 請選擇階級角色 --</option>
+                    {assignableRoles.map((r) => (
+                      <option key={r.id} value={String(r.id)}>
+                        {r.name_zh} ({r.code}) — Rank {r.rank} · {SCOPE_SHORT_LABELS[r.data_scope] || r.data_scope}
+                      </option>
+                    ))}
+                  </select>
+                </div>
 
-                {!newUser.is_superuser && (
+                {selectedCreateRole?.code !== 'superadmin' && (
                   <div className="mt-4 space-y-4">
 
                     <div className="relative mb-4">
                       <label className="block text-sm font-medium text-gray-700 mb-1">
-                        所屬 App 專案 (可多選) *
+                        所屬 App 專案 (選填，可多選)
                       </label>
 
                       <div
@@ -431,81 +534,46 @@ const UserManagement = () => {
                       )}
                     </div>
 
-                    {isSuperuser ? (
-                      <div className="w-full">
-                        <label className="block text-sm font-medium text-gray-700">
-                          分配所屬部門 (Department)
-                        </label>
-                        <div className="relative w-full mt-1">
-                          <select
-                            className="form-select"
-                            value={newUser.dept_code || departmentCode}
-                            onFocus={() => {
-                              setIsAppMenuOpen(false);
-                              setIsDeptSelectOpen(true);
-                            }}
-                            onBlur={() => setIsDeptSelectOpen(false)}
-                            onChange={(e) => {
-                              setNewUser({ ...newUser, dept_code: e.target.value });
-                              setIsDeptSelectOpen(false);
-                              e.target.blur();
-                            }}
-                            required={!newUser.is_superuser}
-                          >
-                            <option value="">-- 請選擇部門 --</option>
-                            {Array.isArray(departments) && departments.map((dept) => {
-                              const displayLabel = `${dept.dept_name_zh} / ${dept.dept_name_en}`;
-
-                              return (
-                                <option key={dept.dept_code} value={dept.dept_code}>
-                                  {displayLabel} ({dept.dept_code})
-                                </option>
-                              );
-                            })}
-                          </select>
-                          <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-3 text-gray-400">
-                            <ChevronDown
-                              className={`h-4 w-4 transform transition-transform duration-200 ${isDeptSelectOpen ? 'rotate-180' : 'rotate-0'
-                                }`}
-                            />
-                          </div>
+                    <div className="w-full">
+                      <label className="block text-sm font-medium text-gray-700">
+                        分配所屬部門 (Department)
+                      </label>
+                      <div className="relative w-full mt-1">
+                        <select
+                          className="form-select disabled:bg-slate-100"
+                          disabled={myDataScope === 'department' && Boolean(myDeptId)}
+                          value={newUser.dept_id || (myDeptId ? String(myDeptId) : '')}
+                          onFocus={() => {
+                            setIsAppMenuOpen(false);
+                            setIsDeptSelectOpen(true);
+                          }}
+                          onBlur={() => setIsDeptSelectOpen(false)}
+                          onChange={(e) => {
+                            setNewUser({ ...newUser, dept_id: e.target.value });
+                            setIsDeptSelectOpen(false);
+                            e.target.blur();
+                          }}
+                          required={selectedCreateRole?.code !== 'superadmin'}
+                        >
+                          <option value="">-- 請選擇部門 --</option>
+                          {Array.isArray(departments) && departments.map((dept) => {
+                            const displayLabel = `${dept.dept_name_zh} / ${dept.dept_name_en}`;
+                            return (
+                              <option key={dept.dept_id} value={String(dept.dept_id)}>
+                                {displayLabel} ({dept.dept_code})
+                              </option>
+                            );
+                          })}
+                        </select>
+                        <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-3 text-gray-400">
+                          <ChevronDown
+                            className={`h-4 w-4 transform transition-transform duration-200 ${isDeptSelectOpen ? 'rotate-180' : 'rotate-0'}`}
+                          />
                         </div>
                       </div>
-                    ) : null}
-                    <div>
-                      <label className="block text-sm font-medium text-gray-700 mb-2">
-                        管理員級別 (Permission Level) *
-                      </label>
-
-                      <div className="flex items-center space-x-6 bg-gray-50 p-3 rounded-md border border-gray-200">
-                        <label className="flex items-center cursor-pointer select-none">
-                          <input
-                            type="radio"
-                            name="admin_level"
-                            className="h-4 w-4 text-indigo-600 focus:ring-indigo-500 border-gray-300"
-                            checked={newUser.permission_level === 2}
-                            onChange={() => setNewUser({ ...newUser, permission_level: 2 })}
-                          />
-                          <div className="ml-2">
-                            <span className="block text-sm font-medium text-gray-900">一般管理員</span>
-                            {/* <span className="block text-xs text-gray-500">可檢視與編輯專案資料 (Editor)</span> */}
-                          </div>
-                        </label>
-
-                        <label className="flex items-center cursor-pointer select-none">
-                          <input
-                            type="radio"
-                            name="admin_level"
-                            className="h-4 w-4 text-indigo-600 focus:ring-indigo-500 border-gray-300"
-                            checked={newUser.permission_level === 3}
-                            onChange={() => setNewUser({ ...newUser, permission_level: 3 })}
-                          />
-                          <div className="ml-2">
-                            <span className="block text-sm font-medium text-gray-900">高級管理員</span>
-                            {/* <span className="block text-xs text-gray-500">具備專案最高權限與帳號管理 (Admin)</span> */}
-                          </div>
-                        </label>
-                      </div>
+                      {myDataScope === 'department' && (
+                        <p className="text-[11px] text-slate-500 mt-1">部門主管僅能在所屬部門 ({departmentCode}) 內建立人員。</p>
+                      )}
                     </div>
                   </div>
                 )}
@@ -540,10 +608,48 @@ const UserManagement = () => {
 
   return (
     <div className="space-y-5">
+      {canManageRoles && (
+        <div className="bg-white rounded-2xl border border-slate-200 p-2 shadow-sm flex flex-wrap gap-2">
+          {[
+            ...(canViewUsers ? [{ id: 'users', label: '帳號與部門人員清單', icon: Users }] : []),
+            { id: 'roles', label: '階級與權限管理', icon: Shield },
+            { id: 'policies', label: '部門權限覆寫策略', icon: Layers },
+          ].map((tab) => {
+            const Icon = tab.icon;
+            const active = activeSubTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveSubTab(tab.id)}
+                className={`inline-flex items-center px-4 py-2 rounded-xl text-xs font-semibold transition ${
+                  active
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+              >
+                <Icon className="w-4 h-4 mr-1.5" />
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {activeSubTab === 'roles' && canManageRoles && (
+        <RolePermissionManager mode="roles" />
+      )}
+
+      {activeSubTab === 'policies' && canManageRoles && (
+        <RolePermissionManager mode="policies" />
+      )}
+
+      {activeSubTab === 'users' && (
+      <>
       <div className="flex flex-wrap justify-between items-center gap-3 bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
         <div>
           <h2 className="text-xl font-bold text-slate-900">帳號與部門權限清單</h2>
-          <p className="text-xs text-slate-500 mt-0.5">共 {filteredUsers.length} 位管理員帳號</p>
+          <p className="text-xs text-slate-500 mt-0.5">共 {filteredUsers.length} 位系統帳號</p>
         </div>
         {hasManagePermission && (
           <button
@@ -603,23 +709,24 @@ const UserManagement = () => {
                       <div className="text-sm font-medium text-gray-900">
                         {getDisplayName(user)}
                       </div>
-                      {user.is_superuser ? (
-                        <span className="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-red-100 text-red-800">
-                          超級管理員
+                      <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                        <span className={`px-2 inline-flex text-xs leading-5 font-semibold rounded-full ${
+                          user.role_code === 'superadmin' || user.is_superuser
+                            ? 'bg-red-100 text-red-800'
+                            : user.role_code === 'admin' || (user.role_rank ?? 0) >= 70
+                              ? 'bg-purple-100 text-purple-800'
+                              : user.role_code === 'dept_manager' || (user.role_rank ?? 0) >= 40
+                                ? 'bg-blue-100 text-blue-800'
+                                : 'bg-gray-100 text-gray-700'
+                        }`}>
+                          {user.role_name_zh || (user.is_superuser ? '超級管理員' : '普通職員')}
                         </span>
-                      ) : user.permission_level === 3 ? (
-                        <span className="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-purple-100 text-purple-800">
-                          高級管理員
-                        </span>
-                      ) : user.permission_level === 2 ? (
-                        <span className="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-blue-100 text-blue-800">
-                          一般管理員
-                        </span>
-                      ) : (
-                        <span className="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-gray-100 text-gray-600">
-                          普通用戶
-                        </span>
-                      )}
+                        {user.data_scope && (
+                          <span className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-slate-100 text-slate-500">
+                            {SCOPE_SHORT_LABELS[user.data_scope] || user.data_scope}
+                          </span>
+                        )}
+                      </div>
                       <div className="text-xs text-gray-500 mt-1">
                         {user.department_code ? (
                           <span className="font-semibold text-gray-700">
@@ -660,6 +767,15 @@ const UserManagement = () => {
                   <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
                     <div className="flex items-center justify-end gap-1.5">
 
+                      {/* 編輯階級與部門 */}
+                      <button
+                        onClick={() => openEditRoleDeptModal(user)}
+                        className="transition-colors p-1 rounded bg-gray-50 border border-gray-100 text-slate-600 hover:text-indigo-600 hover:bg-indigo-50 hover:border-indigo-100"
+                        title="編輯階級與部門"
+                      >
+                        <Edit3 className="h-5 w-5" />
+                      </button>
+
                       {/* 變更 App 權限按鈕 */}
                       {canEditUserAppPermissions(user) && (
                         <button
@@ -685,29 +801,8 @@ const UserManagement = () => {
                         </button>
                       )}
 
-                      {/* 變更權限管理按鈕（支援提升與降職） */}
-                      {canChangeUserPermission(user) && (
-                        user.permission_level < 3 ? (
-                          <button
-                            onClick={() => handlePromotionORDemotion(user)}
-                            className="text-amber-600 hover:text-amber-900 bg-gray-50 border border-gray-100 p-1 rounded hover:bg-amber-50 transition-colors"
-                            title="提升為高級管理員"
-                          >
-                            <ShieldAlert className="h-5 w-5" />
-                          </button>
-                        ) : (
-                          <button
-                            onClick={() => handlePromotionORDemotion(user)}
-                            className="text-rose-600 hover:text-rose-900 bg-gray-50 border border-gray-100 p-1 rounded hover:bg-rose-50 transition-colors"
-                            title="解除高級管理員身份"
-                          >
-                            <ShieldAlert className="h-5 w-5" />
-                          </button>
-                        )
-                      )}
-
                       {/* 刪除使用者按鈕 */}
-                      {isSuperuser && (
+                      {hasDeletePermission && (
                         <button
                           onClick={() => handleDeleteUser(user)}
                           className="text-red-500 hover:text-red-900 hover:bg-red-50 bg-gray-50 border border-gray-100 p-1 rounded transition-colors"
@@ -788,6 +883,86 @@ const UserManagement = () => {
         </div>
       )}
       {createUserModal}
+
+      {/* 編輯階級與部門 Modal */}
+      {editingProfileUser && (
+        <div className="fixed inset-0 z-50 !mt-0 flex items-center justify-center bg-slate-950/50 backdrop-blur-sm p-4">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md overflow-hidden">
+            <form onSubmit={handleSaveRoleDept}>
+              <div className="px-6 py-4 bg-slate-900 text-white">
+                <h3 className="text-base font-bold">編輯帳號階級與部門</h3>
+                <p className="text-xs text-slate-300 mt-0.5">
+                  對象：{getDisplayName(editingProfileUser)}
+                </p>
+              </div>
+              <div className="p-6 space-y-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">顯示名稱</label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={100}
+                    value={editRoleDeptForm.display_name}
+                    onChange={(e) => setEditRoleDeptForm({ ...editRoleDeptForm, display_name: e.target.value })}
+                    className="form-input mt-0"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">階級角色</label>
+                  <select
+                    required
+                    value={editRoleDeptForm.role_id}
+                    onChange={(e) => setEditRoleDeptForm({ ...editRoleDeptForm, role_id: e.target.value })}
+                    className="form-select mt-0"
+                  >
+                    {assignableRoles.map((r) => (
+                      <option key={r.id} value={String(r.id)}>
+                        {r.name_zh} ({r.code}) — Rank {r.rank}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {roles.find((r) => String(r.id) === String(editRoleDeptForm.role_id))?.code !== 'superadmin' && (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">所屬部門</label>
+                    <select
+                      disabled={myDataScope === 'department' && Boolean(myDeptId)}
+                      value={editRoleDeptForm.dept_id}
+                      onChange={(e) => setEditRoleDeptForm({ ...editRoleDeptForm, dept_id: e.target.value })}
+                      className="form-select mt-0 disabled:bg-slate-100"
+                    >
+                      <option value="">未指定部門</option>
+                      {departments.map((dept) => (
+                        <option key={dept.dept_id} value={String(dept.dept_id)}>
+                          {dept.dept_name_zh} ({dept.dept_code})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+              <div className="px-6 py-3 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingProfileUser(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-100"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingRoleDept}
+                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold"
+                >
+                  {savingRoleDept ? '儲存中...' : '確認儲存'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+      </>
+      )}
     </div>
   );
 };

@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from jose import jwt, JWTError
 
 from ...database import get_db, SessionLocal
+from ...core.rbac import resolve_user_access
 from ...core.security import create_access_token, verify_token
 from ...core.system_settings import (
     get_max_login_attempts,
@@ -78,11 +79,12 @@ async def login_v2(form_data: OAuth2PasswordRequestForm = Depends(), db: Session
     db.commit()
     db.refresh(user)
 
-    is_super = bool(getattr(user, "is_superuser", False))
+    access = resolve_user_access(db, {"user_id": user.id, "sub": str(user.username)})
+    is_super = access.is_superuser
     user_app_id = getattr(user, "app_id", None)
-    user_department_code = getattr(user, "department_code", None)
+    user_department_code = access.department_code
     user_permission_level = getattr(user, "permission_level", 1)
-    user_display_name = (getattr(user, "display_name", None) or "").strip() or str(user.username)
+    user_display_name = access.display_name
 
     timeout_minutes = get_session_timeout_minutes(db)
     is_exempt = (user.id == 1)
@@ -94,7 +96,11 @@ async def login_v2(form_data: OAuth2PasswordRequestForm = Depends(), db: Session
             "display_name": user_display_name,
             "is_superuser": is_super,
             "app_id": user_app_id,
+            "dept_id": access.dept_id,
             "department_code": user_department_code,
+            "role_id": access.role_id,
+            "role_code": access.role_code,
+            "data_scope": access.data_scope,
             "permission_level": user_permission_level,
             "session_timeout_exempt": is_exempt,
             "session_timeout_minutes": None if is_exempt else timeout_minutes,
@@ -116,7 +122,15 @@ async def login_v2(form_data: OAuth2PasswordRequestForm = Depends(), db: Session
             "is_active": user.is_active,
             "is_superuser": is_super,
             "app_id": user.app_id,
-            "department_code": user.department_code,
+            "dept_id": access.dept_id,
+            "department_code": user_department_code,
+            "department_name_zh": access.department_name_zh,
+            "role_id": access.role_id,
+            "role_code": access.role_code,
+            "role_name_zh": access.role_name_zh,
+            "role_rank": access.rank,
+            "data_scope": access.data_scope,
+            "permissions": sorted(access.permissions),
             "permission_level": user.permission_level,
             "session_timeout_exempt": is_exempt,
             "session_timeout_minutes": None if is_exempt else timeout_minutes,

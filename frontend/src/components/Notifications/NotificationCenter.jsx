@@ -5,6 +5,7 @@ import {
   X, Eye, UserCheck, Inbox, Ban, CalendarClock, MonitorSmartphone
 } from 'lucide-react';
 import api from '../../services/api';
+import AuthUser from '../../models/AuthUser';
 
 const PRIORITY_META = {
   normal: {
@@ -85,6 +86,12 @@ const getLifecycleBadge = (item) => {
 };
 
 export default function NotificationCenter() {
+  const authUser = AuthUser.fromStorage();
+  const canSendNotifications = authUser.hasPermission('notifications.send');
+  const canRevokeNotifications = authUser.hasPermission('notifications.revoke');
+  const isDeptScoped = !authUser.isSuperuser && authUser.dataScope === 'department';
+  const myDeptCode = authUser.departmentCode || '';
+
   const [devices, setDevices] = useState([]);
   const [departments, setDepartments] = useState([]);
   const [users, setUsers] = useState([]);
@@ -94,10 +101,10 @@ export default function NotificationCenter() {
 
   // Form state
   const [channels, setChannels] = useState('both');
-  const [targetType, setTargetType] = useState('all');
+  const [targetType, setTargetType] = useState(isDeptScoped ? 'department' : 'all');
   const [selectedDeviceIds, setSelectedDeviceIds] = useState([]);
   const [deviceSearch, setDeviceSearch] = useState('');
-  const [selectedDeptCode, setSelectedDeptCode] = useState('');
+  const [selectedDeptCode, setSelectedDeptCode] = useState(isDeptScoped ? myDeptCode : '');
   const [selectedUserId, setSelectedUserId] = useState('');
 
   const [priority, setPriority] = useState('normal');
@@ -352,6 +359,7 @@ export default function NotificationCenter() {
     <div className="space-y-6">
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         {/* Left: Compose Notification */}
+        {canSendNotifications && (
         <div className="xl:col-span-5 bg-white rounded-2xl border border-slate-200 shadow-sm p-6">
           <div className="flex items-center justify-between mb-5">
             <div className="flex items-center gap-2.5">
@@ -424,7 +432,7 @@ export default function NotificationCenter() {
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-2">推送目標範圍</label>
               <div className="grid grid-cols-2 gap-2.5">
-                {TARGET_TYPE_OPTIONS.map((opt) => {
+                {TARGET_TYPE_OPTIONS.filter((opt) => !(isDeptScoped && opt.key === 'all')).map((opt) => {
                   const Icon = opt.icon;
                   const disabled = channels === 'web' && opt.key === 'devices';
                   const active = targetType === opt.key;
@@ -538,8 +546,9 @@ export default function NotificationCenter() {
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">選擇部門</label>
                 <select
-                  className="form-select"
-                  value={selectedDeptCode}
+                  className="form-select disabled:bg-slate-100"
+                  disabled={isDeptScoped && Boolean(myDeptCode)}
+                  value={isDeptScoped && myDeptCode ? myDeptCode : selectedDeptCode}
                   onChange={(e) => setSelectedDeptCode(e.target.value)}
                 >
                   <option value="">-- 請選擇部門 --</option>
@@ -747,9 +756,10 @@ export default function NotificationCenter() {
             </button>
           </form>
         </div>
+        )}
 
         {/* Right: History & Delivery Tracking */}
-        <div className="xl:col-span-7 bg-white rounded-2xl border border-slate-200 shadow-sm p-6">
+        <div className={`${canSendNotifications ? 'xl:col-span-7' : 'xl:col-span-12'} bg-white rounded-2xl border border-slate-200 shadow-sm p-6`}>
           <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
             <div className="flex items-center gap-2.5">
               <div className="w-9 h-9 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center border border-slate-200">
@@ -823,7 +833,7 @@ export default function NotificationCenter() {
                     </div>
 
                     <div className="flex items-center gap-1.5 shrink-0">
-                      {lifecycle.canRevoke && (
+                      {canRevokeNotifications && lifecycle.canRevoke && (
                         <button
                           type="button"
                           disabled={revokingId === item.id}

@@ -17,7 +17,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from ..config import settings
-from ..core.security import verify_token
+from ..core.rbac import UserAccess, require_permission
 from ..core.utils import ensure_directory_exists, get_hkt_now, hkt_naive_now, hkt_naive_to_iso
 from ..database import SessionLocal, get_db
 
@@ -68,11 +68,6 @@ _backup_state: Dict[str, Any] = {
     "last_backup_at": None,
     "last_backup_error": None,
 }
-
-
-def _require_superuser(token_payload: dict) -> None:
-    if not token_payload.get("is_superuser"):
-        raise HTTPException(status_code=403, detail="僅超級管理員可執行資料庫管理操作")
 
 
 def _get_existing_tables(db: Session) -> List[str]:
@@ -171,7 +166,7 @@ def _backup_files_list() -> List[Dict[str, Any]]:
 @router.get("/stats")
 async def get_database_stats(
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("database.view", "database.manage")),
 ):
     """取得全資料庫資料表狀態、MariaDB 資訊、磁碟與備份狀態"""
     rows = db.execute(
@@ -290,10 +285,9 @@ async def get_database_stats(
 
 @router.get("/backups")
 async def list_backups(
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("database.manage")),
 ):
     """列出歷史資料庫備份檔案"""
-    _require_superuser(token_payload)
     with _backup_lock:
         info = dict(_backup_state)
     return {
@@ -413,10 +407,9 @@ def _perform_backup_job():
 @router.post("/backup")
 async def backup_database(
     background_tasks: BackgroundTasks,
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("database.manage")),
 ):
     """觸發背景資料庫備份（mysqldump + zip）"""
-    _require_superuser(token_payload)
     with _backup_lock:
         if _backup_state["status"] == "running":
             raise HTTPException(status_code=409, detail="已有備份任務正在進行中，請稍候完成")
@@ -430,10 +423,9 @@ async def backup_database(
 @router.get("/backups/{filename}/download")
 async def download_backup_file(
     filename: str,
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("database.manage")),
 ):
     """下載指定備份檔"""
-    _require_superuser(token_payload)
     fpath = _validate_backup_filename(filename)
     return FileResponse(path=fpath, filename=filename, media_type="application/zip")
 
@@ -441,10 +433,9 @@ async def download_backup_file(
 @router.delete("/backups/{filename}")
 async def delete_backup_file(
     filename: str,
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("database.manage")),
 ):
     """刪除指定備份檔"""
-    _require_superuser(token_payload)
     fpath = _validate_backup_filename(filename)
     os.remove(fpath)
     return {"status": "success", "deleted": filename}
@@ -456,10 +447,9 @@ async def preview_table_data(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("database.manage")),
 ):
     """分頁預覽指定資料表資料（自動遮蔽密碼與 API 金鑰敏感欄位）"""
-    _require_superuser(token_payload)
     tname = _validate_table_name(db, table_name)
 
     total_count = int(db.execute(text(f"SELECT COUNT(*) FROM `{tname}`")).scalar() or 0)
@@ -496,10 +486,9 @@ async def export_data(
     format: str = "csv",
     limit: int = Query(50000, ge=1, le=200000),
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("database.manage")),
 ):
     """匯出指定資料表資料（支援 CSV 與 JSON，自動遮蔽敏感欄位）"""
-    _require_superuser(token_payload)
     tname = _validate_table_name(db, table)
     fmt = (format or "csv").strip().lower()
     if fmt not in ("csv", "json"):
@@ -604,10 +593,9 @@ def _preview_cleanup_counts(db: Session, days: int, targets: List[str]) -> tuple
 async def preview_cleanup_database(
     payload: CleanupRequestPayload,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("database.manage")),
 ):
     """預覽清理過期資料將會影響的筆數"""
-    _require_superuser(token_payload)
     cutoff, counts = _preview_cleanup_counts(db, payload.days, payload.targets)
     return {
         "days": payload.days,
@@ -623,10 +611,9 @@ async def cleanup_database(
     payload: Optional[CleanupRequestPayload] = None,
     days: int = Query(90, ge=1, le=3650),
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("database.manage")),
 ):
     """精準清理指定類別的過期紀錄（不刪除 devices 主檔資料）"""
-    _require_superuser(token_payload)
     eff_days = payload.days if payload is not None else days
     eff_targets = payload.targets if payload is not None else ["update_logs", "orphan_apks"]
     cutoff = hkt_naive_now() - timedelta(days=eff_days)
@@ -686,10 +673,9 @@ class OptimizeTablesPayload(BaseModel):
 async def optimize_database_tables(
     payload: Optional[OptimizeTablesPayload] = None,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("database.manage")),
 ):
     """對指定或含有碎片空間的資料表執行 OPTIMIZE TABLE"""
-    _require_superuser(token_payload)
     existing = _get_existing_tables(db)
     req_tables = payload.tables if (payload and payload.tables) else None
 

@@ -4,6 +4,7 @@ import {
   Server, Wrench, AlertTriangle, CheckCircle2, FileArchive, X, Sparkles,
 } from 'lucide-react';
 import api from '../../services/api';
+import AuthUser from '../../models/AuthUser';
 
 const CLEANUP_TARGET_OPTIONS = [
   { key: 'device_location_history', label: '設備定位與電量歷史 (device_location_history)' },
@@ -32,7 +33,8 @@ const formatUptime = (secs) => {
 };
 
 const DatabaseManagementPanel = () => {
-  const isSuperuser = localStorage.getItem('isSuperuser') === 'true';
+  const authUser = AuthUser.fromStorage();
+  const isSuperuser = authUser.hasPermission('database.manage');
 
   const [stats, setStats] = useState(null);
   const [backups, setBackups] = useState([]);

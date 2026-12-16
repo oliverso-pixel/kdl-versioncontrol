@@ -49,7 +49,20 @@ function MainLayout({ setIsAuthenticated }) {
 
   useEffect(() => {
     const syncUser = () => setCurrentUser(AuthUser.fromStorage());
+    const refreshAccess = () => {
+      if (localStorage.getItem('apiMode') !== 'v1') {
+        api.getMyPermissions()
+          .then((permData) => {
+            if (permData) {
+              AuthUser.updateAccessStorage(permData);
+              setCurrentUser(AuthUser.fromStorage());
+            }
+          })
+          .catch(() => {});
+      }
+    };
     window.addEventListener('user-profile-updated', syncUser);
+    window.addEventListener('user-access-updated', refreshAccess);
     if (localStorage.getItem('apiMode') !== 'v1') {
       api.getMyProfile()
         .then((p) => {
@@ -58,12 +71,16 @@ function MainLayout({ setIsAuthenticated }) {
               displayName: p.display_name,
               email: p.email,
             });
+            AuthUser.updateAccessStorage(p);
             setCurrentUser(AuthUser.fromStorage());
           }
         })
         .catch(() => {});
     }
-    return () => window.removeEventListener('user-profile-updated', syncUser);
+    return () => {
+      window.removeEventListener('user-profile-updated', syncUser);
+      window.removeEventListener('user-access-updated', refreshAccess);
+    };
   }, []);
 
   useEffect(() => {
@@ -103,14 +120,16 @@ function MainLayout({ setIsAuthenticated }) {
   };
 
   const navigation = [
-    { name: '營運儀表板', icon: LayoutDashboard, view: 'dashboard' },
-    ...(user.isAccessibleLevel(1) ? [{ name: '企業商城', icon: Package, view: 'store' }] : []),
-    ...(user.isAccessibleLevel(1) ? [{ name: '設備監控', icon: Smartphone, view: 'devices' }] : []),
-    ...(user.isAccessibleLevel(1) ? [{ name: '訊息通知', icon: Bell, view: 'notifications' }] : []),
-    ...(user.isAccessibleLevel(3) ? [{ name: 'Wi-Fi 管理', icon: Wifi, view: 'wifi' }] : []),
-    ...(user.isAccessibleLevel(3) ? [{ name: '部門管理', icon: Building2, view: 'departments' }] : []),
-    ...(user.isAccessibleLevel(3) ? [{ name: '帳號管理', icon: Users, view: 'users_v2' }] : []),
-    ...(user.isAccessibleLevel(3) ? [{ name: '系統設定', icon: Settings, view: 'settings' }] : []),
+    ...(user.hasPermission('dashboard.view') ? [{ name: '營運儀表板', icon: LayoutDashboard, view: 'dashboard' }] : []),
+    ...(user.hasPermission('store.view') ? [{ name: '企業商城', icon: Package, view: 'store' }] : []),
+    ...(user.hasPermission('devices.view') ? [{ name: '設備監控', icon: Smartphone, view: 'devices' }] : []),
+    ...(user.hasPermission('notifications.view') ? [{ name: '訊息通知', icon: Bell, view: 'notifications' }] : []),
+    ...(user.hasAnyPermission(['wifi.view', 'wifi.manage']) ? [{ name: 'Wi-Fi 管理', icon: Wifi, view: 'wifi' }] : []),
+    ...(user.hasAnyPermission(['departments.view', 'departments.manage']) ? [{ name: '部門管理', icon: Building2, view: 'departments' }] : []),
+    ...(user.hasAnyPermission(['users.view', 'roles.manage']) ? [{ name: '帳號與權限', icon: Users, view: 'users_v2' }] : []),
+    ...(user.hasAnyPermission(['settings.view', 'settings.manage', 'database.view', 'database.manage'])
+      ? [{ name: '系統設定', icon: Settings, view: 'settings' }]
+      : []),
     { name: '個人設定', icon: UserCircle, view: 'profile' },
   ];
 
@@ -121,27 +140,33 @@ function MainLayout({ setIsAuthenticated }) {
       case 'dashboard':
         return <Dashboard onNavigate={handleNavigate} />;
       case 'store':
+        if (!user.hasPermission('store.view')) return <Navigate to="/" replace />;
         return <StoreManagement />;
       case 'devices':
+        if (!user.hasPermission('devices.view')) return <Navigate to="/" replace />;
         return <DeviceMonitoring initialSearch={deviceInitialSearch} />;
       case 'notifications':
+        if (!user.hasPermission('notifications.view')) return <Navigate to="/" replace />;
         return <NotificationCenter />;
       case 'wifi':
-        if (!user.isAccessibleLevel(3)) {
+        if (!user.hasAnyPermission(['wifi.view', 'wifi.manage'])) {
           return <Navigate to="/" replace />;
         }
         return <WifiManagement />;
       case 'departments':
-        if (!user.isAccessibleLevel(3)) {
+        if (!user.hasAnyPermission(['departments.view', 'departments.manage'])) {
           return <Navigate to="/" replace />;
         }
         return <DepartmentManagement />;
       case 'users_v2':
-        if (!user.isAccessibleLevel(3)) {
+        if (!user.hasAnyPermission(['users.view', 'roles.manage'])) {
           return <Navigate to="/" replace />;
         }
         return <UserManagement />;
       case 'settings':
+        if (!user.hasAnyPermission(['settings.view', 'settings.manage', 'database.view', 'database.manage'])) {
+          return <Navigate to="/" replace />;
+        }
         return <SystemSettings />;
       case 'profile':
         return <UserProfileSettings />;
@@ -196,7 +221,7 @@ function MainLayout({ setIsAuthenticated }) {
               <div className="min-w-0 flex-1">
                 <p className="text-xs font-semibold text-white truncate">{user.getDisplayName()}</p>
                 <p className="text-[11px] text-slate-400 truncate">
-                  {user.departmentCode || '全公司 / 未指定部門'}
+                  {user.getRoleLabel()}{user.departmentCode ? ` · ${user.departmentCode}` : ''}
                 </p>
               </div>
               <UserCircle className="w-4 h-4 text-slate-400 shrink-0" />
@@ -273,6 +298,9 @@ function MainLayout({ setIsAuthenticated }) {
             <p className="text-xs text-slate-500 truncate hidden sm:block">{activeMeta.subtitle}</p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            <span className="hidden md:inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
+              {user.getRoleLabel()}
+            </span>
             {user.departmentCode && (
               <span className="hidden md:inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-slate-100 text-slate-700 border border-slate-200">
                 部門: {user.departmentCode}

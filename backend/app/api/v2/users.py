@@ -7,11 +7,19 @@ from collections import Counter
 import bcrypt
 import re
 from ...database import get_db
+from ...core.rbac import (
+    UserAccess,
+    invalidate_rbac_cache,
+    require_permission,
+    resolve_user_access,
+    sync_legacy_role_fields,
+)
 from ...core.security import verify_token, hash_password
 from ...models.admin_user import AdminUser
 from .auth import FAILED_LOGIN_CACHE
 from ...models.department import Department
 from ...models.device import Device
+from ...models.rbac import DepartmentRolePolicy, Role
 import json
 
 _EMAIL_FORMAT_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -41,7 +49,13 @@ class SelfProfileUpdate(BaseModel):
 
 class SelfPasswordChange(BaseModel):
     current_password: str
-    new_password: str 
+    new_password: str
+
+
+class UserRoleDeptUpdate(BaseModel):
+    role_id: Optional[int] = None
+    dept_id: Optional[int] = None
+    display_name: Optional[str] = None
 
 router = APIRouter(tags=["Users V2"])
 
@@ -67,72 +81,121 @@ class DepartmentUpdate(BaseModel):
     dept_name_en: Optional[str] = None
 
 
-def _require_department_admin(token: dict) -> None:
-    if bool(token.get("is_superuser", False)):
+def _get_user_rank(u: AdminUser, roles_by_id: dict) -> int:
+    if bool(getattr(u, "is_superuser", False)):
+        return 100
+    r = roles_by_id.get(getattr(u, "role_id", None))
+    if r:
+        return int(r.rank or 0)
+    lvl = int(getattr(u, "permission_level", 1) or 1)
+    return 70 if lvl >= 3 else (50 if lvl == 2 else 10)
+
+
+def _check_manage_target_user(access: UserAccess, target_user: AdminUser, roles_by_id: dict) -> None:
+    if access.is_superuser or access.role_code == "superadmin":
         return
-    try:
-        perm_level = int(token.get("permission_level", 0))
-    except (TypeError, ValueError):
-        perm_level = 0
-    if perm_level < 3:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="權限不足，僅高級管理員或超級管理員可管理部門。"
+    if access.data_scope == "department":
+        target_dept_id = getattr(target_user, "dept_id", None)
+        target_dept_code = (getattr(target_user, "department_code", None) or "").strip().lower()
+        my_dept_code = (access.department_code or "").strip().lower()
+        same_dept = (
+            (access.dept_id is not None and target_dept_id == access.dept_id)
+            or (my_dept_code and target_dept_code == my_dept_code)
         )
-
-@router.get("/admin/users")
-async def get_users(db: Session = Depends(get_db), token: dict = Depends(verify_token)):
-    operator_is_super = bool(token.get("is_superuser", False))
-    operator_dept_code = token.get("department_code")
-
-    # base_query = db.query(AdminUser, Department).outerjoin(
-    #     Department, AdminUser.department_code == Department.dept_code
-    # )
-    base_query = db.query(AdminUser, Department).outerjoin(
-        Department, 
-        collate(AdminUser.department_code, 'utf8mb4_unicode_ci') == collate(Department.dept_code, 'utf8mb4_unicode_ci')
-        )
-    if not operator_is_super:
-        if not operator_dept_code:
+        if not same_dept:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="您的帳號未配置部門代碼，無法查詢人員清單。"
+                detail="權限不足，您僅能管理所屬部門的帳號",
             )
-        base_query = base_query.filter(AdminUser.department_code == operator_dept_code)
+    elif access.data_scope == "self" and target_user.id != access.user_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="權限不足")
 
-    query_results = base_query.all()
-    
+    target_rank = _get_user_rank(target_user, roles_by_id)
+    if target_rank >= access.rank:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="權限不足，您無法變更同等或更高階級使用者的狀態與權限",
+        )
+
+
+@router.get("/admin/users")
+async def get_users(
+    db: Session = Depends(get_db),
+    access: UserAccess = Depends(require_permission("users.view")),
+):
+    query = db.query(AdminUser)
+    if not access.is_superuser and access.data_scope == "department":
+        if access.dept_id is not None and access.department_code:
+            query = query.filter(
+                (AdminUser.dept_id == access.dept_id)
+                | (collate(AdminUser.department_code, "utf8mb4_unicode_ci") == access.department_code)
+            )
+        elif access.dept_id is not None:
+            query = query.filter(AdminUser.dept_id == access.dept_id)
+        elif access.department_code:
+            query = query.filter(
+                collate(AdminUser.department_code, "utf8mb4_unicode_ci") == access.department_code
+            )
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="您的帳號未配置部門，無法查詢人員清單。",
+            )
+    elif not access.is_superuser and access.data_scope == "self":
+        query = query.filter(AdminUser.id == access.user_id)
+
+    users_list = query.order_by(AdminUser.id.asc()).all()
+    all_depts = db.query(Department).all()
+    dept_by_id = {d.dept_id: d for d in all_depts}
+    dept_by_code = {str(d.dept_code).strip().upper(): d for d in all_depts if d.dept_code}
+    roles_by_id = {r.id: r for r in db.query(Role).all()}
+    roles_by_code = {r.code: r for r in roles_by_id.values()}
+
     result = []
-    for u, dept in query_results:
+    for u in users_list:
         raw_app_id = getattr(u, "app_id", None)
         parsed_app_ids = []
         if raw_app_id:
             try:
-                parsed_app_ids = json.loads(raw_app_id) if isinstance(raw_app_id, str) and raw_app_id.startswith('[') else raw_app_id
+                parsed_app_ids = json.loads(raw_app_id) if isinstance(raw_app_id, str) and raw_app_id.startswith("[") else raw_app_id
                 if not isinstance(parsed_app_ids, list):
                     parsed_app_ids = [parsed_app_ids] if parsed_app_ids else []
             except Exception:
                 parsed_app_ids = [raw_app_id] if raw_app_id else []
 
-        is_super = bool(getattr(u, "is_superuser", False))
+        dept = dept_by_id.get(getattr(u, "dept_id", None))
+        if not dept and u.department_code:
+            dept = dept_by_code.get(str(u.department_code).strip().upper())
+
+        role = roles_by_id.get(getattr(u, "role_id", None))
+        is_super = bool(getattr(u, "is_superuser", False)) or bool(role and role.code == "superadmin")
         perm_level = getattr(u, "permission_level", 1)
+        if not role:
+            fallback_code = "superadmin" if is_super else ("admin" if int(perm_level or 1) >= 3 else ("dept_manager" if int(perm_level or 1) == 2 else "staff"))
+            role = roles_by_code.get(fallback_code)
 
         result.append({
-            "id": u.id, 
-            "username": u.username, 
+            "id": u.id,
+            "username": u.username,
             "display_name": _user_display_name(u),
-            "email": u.email, 
-            "is_active": u.is_active, 
+            "email": u.email,
+            "is_active": u.is_active,
             "is_superuser": is_super,
             "last_login": u.last_login,
-            "app_id": parsed_app_ids,  # 回傳陣列
+            "app_id": parsed_app_ids,
             "permission_level": perm_level,
             "is_normal_user": (perm_level == 0) and not is_super,
-            "department_code": u.department_code,
+            "dept_id": dept.dept_id if dept else getattr(u, "dept_id", None),
+            "department_code": dept.dept_code if dept else u.department_code,
             "department_name_zh": dept.dept_name_zh if dept else None,
-            "department_name_en": dept.dept_name_en if dept else None
+            "department_name_en": dept.dept_name_en if dept else None,
+            "role_id": role.id if role else None,
+            "role_code": role.code if role else ("superadmin" if is_super else "staff"),
+            "role_name_zh": role.name_zh if role else ("超級管理員" if is_super else "普通職員"),
+            "role_rank": int(role.rank) if role else (100 if is_super else 10),
+            "data_scope": role.data_scope if role else ("all" if is_super else "self"),
         })
-        
+
     return result
 
 @router.get("/admin/assignable-users")
@@ -141,27 +204,41 @@ async def get_assignable_users(
     token: dict = Depends(verify_token)
 ):
     """取得可綁定至裝置的系統帳號清單及名下啟用裝置數（供設備指派與通知推送使用）。"""
-    users = db.query(AdminUser).filter(AdminUser.is_active == True).order_by(AdminUser.username.asc()).all()
-    dept_map = {dept.dept_code: dept for dept in db.query(Department).all()}
+    access = resolve_user_access(db, token)
+    q = db.query(AdminUser).filter(AdminUser.is_active == True)
+    if not access.is_superuser and access.data_scope == "department":
+        if access.dept_id is not None:
+            q = q.filter(AdminUser.dept_id == access.dept_id)
+        elif access.department_code:
+            q = q.filter(AdminUser.department_code == access.department_code)
+    elif not access.is_superuser and access.data_scope == "self":
+        q = q.filter(AdminUser.id == access.user_id)
+
+    users = q.order_by(AdminUser.username.asc()).all()
+    all_depts = db.query(Department).all()
+    dept_by_id = {d.dept_id: d for d in all_depts}
+    dept_by_code = {d.dept_code: d for d in all_depts}
     device_counts = Counter(
         uid for (uid,) in db.query(Device.assigned_user_id).filter(
             Device.is_active == True,
             Device.assigned_user_id.isnot(None)
         ).all() if uid is not None
     )
-    return [
-        {
+    out = []
+    for u in users:
+        dept = dept_by_id.get(getattr(u, "dept_id", None)) or dept_by_code.get(u.department_code)
+        out.append({
             "id": u.id,
             "username": u.username,
             "display_name": _user_display_name(u),
             "email": u.email,
-            "department_code": u.department_code,
-            "department_name_zh": dept_map[u.department_code].dept_name_zh if u.department_code in dept_map else None,
+            "dept_id": dept.dept_id if dept else getattr(u, "dept_id", None),
+            "department_code": dept.dept_code if dept else u.department_code,
+            "department_name_zh": dept.dept_name_zh if dept else None,
             "is_active": bool(u.is_active),
             "device_count": device_counts.get(u.id, 0),
-        }
-        for u in users
-    ]
+        })
+    return out
 
 
 @router.get("/departments", response_model=List[DepartmentResponse])
@@ -176,7 +253,7 @@ async def get_departments(
 @router.get("/admin/departments")
 async def get_admin_departments(
     db: Session = Depends(get_db),
-    token: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("departments.view", "departments.manage", "users.view", "devices.view", "notifications.view", "wifi.view"))
 ):
     """取得所有部門及關聯設備數／帳號數統計。"""
     departments = db.query(Department).order_by(Department.dept_id.asc()).all()
@@ -191,11 +268,12 @@ async def get_admin_departments(
             Device.department_code.isnot(None)
         ).all() if code
     )
-    user_counts = Counter(
-        code for (code,) in db.query(AdminUser.department_code).filter(
-            AdminUser.department_code.isnot(None)
-        ).all() if code
-    )
+    code_by_id = {d.dept_id: d.dept_code for d in departments}
+    user_counts: Counter = Counter()
+    for uid_dept, ucode in db.query(AdminUser.dept_id, AdminUser.department_code).all():
+        resolved_code = code_by_id.get(uid_dept) if uid_dept in code_by_id else ucode
+        if resolved_code:
+            user_counts[resolved_code] += 1
 
     return [
         {
@@ -217,9 +295,8 @@ async def get_admin_departments(
 async def create_department(
     payload: DepartmentCreate,
     db: Session = Depends(get_db),
-    token: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("departments.manage"))
 ):
-    _require_department_admin(token)
     dept_code = (payload.dept_code or "").strip()
     dept_name_zh = (payload.dept_name_zh or "").strip()
     dept_name_en = (payload.dept_name_en or "").strip()
@@ -262,9 +339,8 @@ async def update_department(
     dept_id: int,
     payload: DepartmentUpdate,
     db: Session = Depends(get_db),
-    token: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("departments.manage"))
 ):
-    _require_department_admin(token)
     dept = db.query(Department).filter(Department.dept_id == dept_id).first()
     if not dept:
         raise HTTPException(status_code=404, detail="找不到指定部門")
@@ -299,13 +375,17 @@ async def update_department(
         db.query(Device).filter(Device.department_code == old_code).update(
             {Device.department_code: new_code}, synchronize_session=False
         )
-        db.query(AdminUser).filter(AdminUser.department_code == old_code).update(
-            {AdminUser.department_code: new_code}, synchronize_session=False
+        db.query(AdminUser).filter(
+            (AdminUser.dept_id == dept_id) | (AdminUser.department_code == old_code)
+        ).update(
+            {AdminUser.department_code: new_code, AdminUser.dept_id: dept_id},
+            synchronize_session=False,
         )
         dept.dept_code = new_code
 
     db.commit()
     db.refresh(dept)
+    invalidate_rbac_cache()
     return {
         "dept_id": dept.dept_id,
         "dept_code": dept.dept_code,
@@ -321,15 +401,16 @@ async def delete_department(
     dept_id: int,
     force: bool = Query(False, description="強制刪除並解除關聯設備與管理員的部門設定"),
     db: Session = Depends(get_db),
-    token: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("departments.manage"))
 ):
-    _require_department_admin(token)
     dept = db.query(Department).filter(Department.dept_id == dept_id).first()
     if not dept:
         raise HTTPException(status_code=404, detail="找不到指定部門")
 
     dev_cnt = db.query(Device).filter(Device.department_code == dept.dept_code).count()
-    user_cnt = db.query(AdminUser).filter(AdminUser.department_code == dept.dept_code).count()
+    user_cnt = db.query(AdminUser).filter(
+        (AdminUser.dept_id == dept.dept_id) | (AdminUser.department_code == dept.dept_code)
+    ).count()
 
     if (dev_cnt > 0 or user_cnt > 0) and not force:
         raise HTTPException(
@@ -342,12 +423,19 @@ async def delete_department(
             {Device.department_code: None}, synchronize_session=False
         )
     if user_cnt > 0:
-        db.query(AdminUser).filter(AdminUser.department_code == dept.dept_code).update(
-            {AdminUser.department_code: None}, synchronize_session=False
+        db.query(AdminUser).filter(
+            (AdminUser.dept_id == dept.dept_id) | (AdminUser.department_code == dept.dept_code)
+        ).update(
+            {AdminUser.department_code: None, AdminUser.dept_id: None},
+            synchronize_session=False,
         )
 
+    db.query(DepartmentRolePolicy).filter(DepartmentRolePolicy.dept_id == dept.dept_id).delete(
+        synchronize_session=False
+    )
     db.delete(dept)
     db.commit()
+    invalidate_rbac_cache()
     return {
         "status": "success",
         "cleared_devices": dev_cnt,
@@ -355,25 +443,60 @@ async def delete_department(
     }
 
 @router.post("/admin/users")
-async def create_user(data: dict, db: Session = Depends(get_db), token: dict = Depends(verify_token)):
-    # 只有超級管理員或高級管理員 (level 3) 才能建立帳號
-    current_operator_is_super = bool(token.get("is_superuser", False))
-    if not current_operator_is_super and int(token.get("permission_level", 0)) < 3:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="權限不足")
+async def create_user(
+    data: dict,
+    db: Session = Depends(get_db),
+    access: UserAccess = Depends(require_permission("users.manage")),
+):
+    current_operator_is_super = access.is_superuser or access.role_code == "superadmin"
 
-    # 只有超級管理員才能建立另一個超級管理員
-    target_is_superuser = bool(data.get("is_superuser", False))
-    if target_is_superuser:
-        if not current_operator_is_super:
-            raise HTTPException(
-                status_code=403, 
-                detail="權限不足。只有超級管理員才可以建立超級管理員帳號。"
-            )
+    # 解析目標角色 (支援 role_id / role_code / 舊版 is_superuser + permission_level)
+    target_role = None
+    if data.get("role_id") not in (None, ""):
+        try:
+            rid = int(data["role_id"])
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="invalidRoleId")
+        target_role = db.query(Role).filter(Role.id == rid, Role.is_active == True).first()
+    elif data.get("role_code"):
+        target_role = db.query(Role).filter(
+            Role.code == str(data["role_code"]).strip().lower(),
+            Role.is_active == True,
+        ).first()
+    else:
+        target_is_super_legacy = bool(data.get("is_superuser", False))
+        if target_is_super_legacy:
+            target_role = db.query(Role).filter(Role.code == "superadmin").first()
+        else:
+            try:
+                lvl = int(data.get("permission_level", 2))
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="invalidPermissionLevel")
+            code_map = {3: "admin", 2: "dept_manager", 1: "staff"}
+            target_code = code_map.get(lvl)
+            if not target_code:
+                raise HTTPException(status_code=400, detail="invalidPermissionLevel")
+            target_role = db.query(Role).filter(Role.code == target_code).first()
+
+    if not target_role:
+        raise HTTPException(status_code=400, detail="找不到指定的階級角色")
+
+    target_is_superuser = target_role.code == "superadmin"
+    if target_is_superuser and not current_operator_is_super:
+        raise HTTPException(
+            status_code=403,
+            detail="權限不足。只有超級管理員才可以建立超級管理員帳號。",
+        )
+    if not current_operator_is_super and int(target_role.rank or 0) >= access.rank:
+        raise HTTPException(
+            status_code=403,
+            detail="權限不足。僅能建立階級低於自己的帳號。",
+        )
 
     # 檢查帳號重複
     if db.query(AdminUser).filter(AdminUser.username == data["username"]).first():
         raise HTTPException(status_code=400, detail="accountExists")
-    
+
     # 檢查 Email 重複
     user_email = data.get("email", "").strip()
     if user_email:
@@ -384,42 +507,115 @@ async def create_user(data: dict, db: Session = Depends(get_db), token: dict = D
     front_app_ids = data.get("app_id", [])
     db_app_id_value = json.dumps(front_app_ids) if isinstance(front_app_ids, list) else front_app_ids
 
-    # 區分超級管理員與一般專案管理員的寫入規則
-    final_dept_code = None if target_is_superuser else data.get("dept_code")
-    if target_is_superuser:
-        final_perm_level = 3
-    else:
-        try:
-            final_perm_level = int(data.get("permission_level", 2))
-        except (TypeError, ValueError):
-            raise HTTPException(status_code=400, detail="invalidPermissionLevel")
-        if final_perm_level not in (1, 2, 3):
-            raise HTTPException(status_code=400, detail="invalidPermissionLevel")
+    # 解析部門 (優先 dept_id，相容 dept_code)
+    resolved_dept = None
+    if not target_is_superuser:
+        if access.data_scope == "department":
+            req_dept_id = data.get("dept_id")
+            req_dept_code = (data.get("dept_code") or "").strip()
+            if req_dept_id not in (None, "") and access.dept_id is not None and int(req_dept_id) != access.dept_id:
+                raise HTTPException(status_code=403, detail="權限不足，僅能在所屬部門內建立帳號")
+            if req_dept_code and access.department_code and req_dept_code.lower() != access.department_code.lower():
+                raise HTTPException(status_code=403, detail="權限不足，僅能在所屬部門內建立帳號")
+            if access.dept_id is not None:
+                resolved_dept = db.query(Department).filter(Department.dept_id == access.dept_id).first()
+            elif access.department_code:
+                resolved_dept = db.query(Department).filter(Department.dept_code == access.department_code).first()
+        else:
+            raw_did = data.get("dept_id")
+            raw_dcode = (data.get("dept_code") or "").strip()
+            if raw_did not in (None, ""):
+                resolved_dept = db.query(Department).filter(Department.dept_id == int(raw_did)).first()
+            elif raw_dcode:
+                resolved_dept = db.query(Department).filter(
+                    collate(Department.dept_code, "utf8mb4_unicode_ci") == raw_dcode
+                ).first()
 
     raw_display = (data.get("display_name") or "").strip()
-
-    # 新增至資料庫
     new_user = AdminUser(
         username=data["username"],
         display_name=raw_display or data["username"],
         email=user_email,
         hashed_password=hash_password(data["password"]),
-        is_superuser=target_is_superuser,
         app_id=db_app_id_value,
-        department_code=final_dept_code,
-        permission_level=final_perm_level
+        dept_id=resolved_dept.dept_id if resolved_dept else None,
+        department_code=resolved_dept.dept_code if resolved_dept else None,
     )
+    sync_legacy_role_fields(new_user, target_role)
     db.add(new_user)
     db.commit()
     return {"status": "success"}
 
-@router.delete("/admin/users/{user_id}")
-async def delete_user(user_id: int, db: Session = Depends(get_db), token: dict = Depends(verify_token)):
-    if not token.get("is_superuser") and int(token.get("permission_level", 0)) < 3:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="權限不足")
 
+@router.put("/admin/users/{user_id}/role-dept")
+async def update_user_role_and_dept(
+    user_id: int,
+    payload: UserRoleDeptUpdate,
+    db: Session = Depends(get_db),
+    access: UserAccess = Depends(require_permission("users.manage")),
+):
+    """調整使用者階級角色、所屬部門 (dept_id) 與顯示名稱"""
+    user = db.query(AdminUser).filter(AdminUser.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="找不到該使用者")
+
+    roles_by_id = {r.id: r for r in db.query(Role).all()}
+    _check_manage_target_user(access, user, roles_by_id)
+
+    is_super_op = access.is_superuser or access.role_code == "superadmin"
+
+    if payload.role_id is not None:
+        new_role = roles_by_id.get(payload.role_id)
+        if not new_role or not new_role.is_active:
+            raise HTTPException(status_code=404, detail="找不到指定的階級角色")
+        if user.id == access.user_id:
+            raise HTTPException(status_code=400, detail="無法透過此介面調整自己的階級")
+        if not is_super_op and (new_role.code == "superadmin" or int(new_role.rank or 0) >= access.rank):
+            raise HTTPException(status_code=403, detail="權限不足，僅能指派低於自身階級的角色")
+        sync_legacy_role_fields(user, new_role)
+        if new_role.code == "superadmin":
+            user.dept_id = None
+            user.department_code = None
+
+    effective_role = roles_by_id.get(user.role_id)
+    if effective_role and effective_role.code != "superadmin" and "dept_id" in payload.model_fields_set:
+        if access.data_scope == "department":
+            if payload.dept_id is not None and access.dept_id is not None and payload.dept_id != access.dept_id:
+                raise HTTPException(status_code=403, detail="權限不足，不可將帳號移出所屬部門")
+        if payload.dept_id is None:
+            user.dept_id = None
+            user.department_code = None
+        else:
+            dept = db.query(Department).filter(Department.dept_id == payload.dept_id).first()
+            if not dept:
+                raise HTTPException(status_code=404, detail="找不到指定部門")
+            user.dept_id = dept.dept_id
+            user.department_code = dept.dept_code
+
+    if payload.display_name is not None:
+        clean_name = payload.display_name.strip()
+        if clean_name:
+            user.display_name = clean_name[:100]
+
+    db.commit()
+    db.refresh(user)
+    return {"status": "success", "detail": f"已更新「{_user_display_name(user)}」的帳號設定"}
+
+
+@router.delete("/admin/users/{user_id}")
+async def delete_user(
+    user_id: int,
+    db: Session = Depends(get_db),
+    access: UserAccess = Depends(require_permission("users.delete")),
+):
+    if user_id == access.user_id:
+        raise HTTPException(status_code=400, detail="不可刪除目前登入中的帳號")
     user = db.query(AdminUser).filter(AdminUser.id == user_id).first()
     if user:
+        roles_by_id = {r.id: r for r in db.query(Role).all()}
+        if bool(getattr(user, "is_superuser", False)):
+            raise HTTPException(status_code=403, detail="不可刪除超級管理員帳號")
+        _check_manage_target_user(access, user, roles_by_id)
         db.query(Device).filter(Device.assigned_user_id == user_id).update(
             {Device.assigned_user_id: None}, synchronize_session=False
         )
@@ -428,84 +624,78 @@ async def delete_user(user_id: int, db: Session = Depends(get_db), token: dict =
     return {"status": "success"}
 
 @router.patch("/admin/users/{user_id}/toggle-active")
-async def toggle_user_active(user_id: int, db: Session = Depends(get_db), token: dict = Depends(verify_token)):
-    """直接手動停用或啟用某個管理員帳號"""
-    
+async def toggle_user_active(
+    user_id: int,
+    db: Session = Depends(get_db),
+    access: UserAccess = Depends(require_permission("users.manage")),
+):
+    """手動停用或啟用受轄階級使用者帳號"""
     user = db.query(AdminUser).filter(AdminUser.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="找不到該使用者")
-        
-    current_permission = int(token.get("permission_level", 0))
-    is_superuser = token.get("is_superuser", False)
-    
-    if not is_superuser:
-        if current_permission < 3 or current_permission <= user.permission_level:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, 
-                detail="權限不足，您無法變更同等或更高階級使用者的狀態"
-            )
+    if user.id == access.user_id:
+        raise HTTPException(status_code=400, detail="無法停用目前登入中的帳號")
+
+    roles_by_id = {r.id: r for r in db.query(Role).all()}
+    _check_manage_target_user(access, user, roles_by_id)
 
     user.is_active = not user.is_active
-    
-    # 除了清空資料庫計數，也必須清空記憶體快取
+
     if user.is_active:
         user.login_attempts = 0
         current_username = str(user.username)
-        # 引入並清理你的登入錯誤快取
         if current_username in FAILED_LOGIN_CACHE:
             del FAILED_LOGIN_CACHE[current_username]
-        
+
     db.commit()
     db.refresh(user)
-    
+
     status_str = "啟用" if user.is_active else "停用"
     return {
-        "status": "success", 
+        "status": "success",
         "detail": f"已將管理員 {_user_display_name(user)} 的狀態改為：{status_str}",
         "is_active": user.is_active
     }
 
 @router.patch("/admin/users/{user_id}/permission")
 async def update_user_permission(
-    user_id: int, 
+    user_id: int,
     action: str = Query(..., pattern="^(promote|demote)$"),
-    db: Session = Depends(get_db), 
-    token: dict = Depends(verify_token)
+    db: Session = Depends(get_db),
+    access: UserAccess = Depends(require_permission("users.manage")),
 ):
     user = db.query(AdminUser).filter(AdminUser.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="找不到該使用者")
-    
-    current_permission = int(token.get("permission_level", 0))
-    is_superuser = token.get("is_superuser", False)
+    if user.id == access.user_id:
+        raise HTTPException(status_code=400, detail="無法變更自己的階級")
 
-    # 無論升降，操作者絕對不能動階級高於或等於自己的人（防同階互整、自我提權、或弄長官）
-    # if current_permission <= user.permission_level:
-    #     raise HTTPException(status_code=403, detail="權限不足，您無法變更同等或更高階級使用者的權限")
+    roles_by_id = {r.id: r for r in db.query(Role).all()}
+    _check_manage_target_user(access, user, roles_by_id)
 
-    # 提權
+    roles_by_code = {r.code: r for r in roles_by_id.values()}
     if action == "promote":
-        if not is_superuser and current_permission < 3:
-            raise HTTPException(status_code=403, detail="權限不足，必須是高級管理員或超級管理員才能提權")
-        
-        user.permission_level = 3
-        detail_msg = f"已將 {_user_display_name(user)} 提升為高級管理員"
-
-    # 降職
-    elif action == "demote":
-        if not is_superuser:
-            raise HTTPException(status_code=403, detail="權限不足，只有超級管理員可以執行降職操作")
-        
-        user.permission_level = 2
-        detail_msg = f"已將 {_user_display_name(user)} 降職"
+        target_role = roles_by_code.get("admin") if access.rank > 70 else roles_by_code.get("dept_manager")
+        if not target_role or (not access.is_superuser and int(target_role.rank or 0) >= access.rank):
+            raise HTTPException(status_code=403, detail="權限不足，無法提升至此階級")
+        sync_legacy_role_fields(user, target_role)
+        detail_msg = f"已將 {_user_display_name(user)} 提升為{target_role.name_zh}"
+    else:
+        target_role = roles_by_code.get("dept_manager") if _get_user_rank(user, roles_by_id) >= 70 else roles_by_code.get("staff")
+        if not target_role:
+            raise HTTPException(status_code=400, detail="找不到目標降職階級")
+        sync_legacy_role_fields(user, target_role)
+        detail_msg = f"已將 {_user_display_name(user)} 調整為{target_role.name_zh}"
 
     db.commit()
     db.refresh(user)
-               
+
     return {
-        "status": "success", 
+        "status": "success",
         "detail": detail_msg,
-        "permission_level": user.permission_level
+        "permission_level": user.permission_level,
+        "role_id": user.role_id,
+        "role_code": target_role.code,
     }
 
 @router.patch("/admin/users/{user_id}/AppPermissions")
@@ -513,25 +703,22 @@ async def update_user_app_permissions(
     user_id: int,
     app_ids: list[str],
     db: Session = Depends(get_db),
-    token: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("users.manage")),
 ):
     user = db.query(AdminUser).filter(AdminUser.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="找不到該使用者")
-    
-    current_permission = int(token.get("permission_level", 0))
-    is_superuser = token.get("is_superuser", False)
 
-    if not is_superuser and current_permission <= user.permission_level:
-        raise HTTPException(status_code=403, detail="權限不足，無法修改此用戶的權限")
+    roles_by_id = {r.id: r for r in db.query(Role).all()}
+    _check_manage_target_user(access, user, roles_by_id)
 
     user.app_id = json.dumps(app_ids) if isinstance(app_ids, list) else app_ids
-    
+
     db.commit()
     db.refresh(user)
 
     return {
-        "status": "success", 
+        "status": "success",
         "detail": "用戶 App 權限更新成功",
         "permission_level": user.permission_level
     }
@@ -542,10 +729,13 @@ async def get_my_profile(
     db: Session = Depends(get_db),
     token: dict = Depends(verify_token),
 ):
-    """取得目前登入帳號的個人基本資料"""
+    """取得目前登入帳號的個人基本資料與有效權限"""
     user = _resolve_current_user(db, token)
+    access = resolve_user_access(db, token)
     dept = None
-    if user.department_code:
+    if access.dept_id is not None:
+        dept = db.query(Department).filter(Department.dept_id == access.dept_id).first()
+    elif user.department_code:
         dept = db.query(Department).filter(
             collate(Department.dept_code, "utf8mb4_unicode_ci") == collate(user.department_code, "utf8mb4_unicode_ci")
         ).first()
@@ -554,10 +744,17 @@ async def get_my_profile(
         "username": user.username,
         "display_name": _user_display_name(user),
         "email": user.email,
-        "department_code": user.department_code,
+        "dept_id": dept.dept_id if dept else access.dept_id,
+        "department_code": dept.dept_code if dept else user.department_code,
         "department_name_zh": dept.dept_name_zh if dept else None,
         "department_name_en": dept.dept_name_en if dept else None,
-        "is_superuser": bool(getattr(user, "is_superuser", False)),
+        "is_superuser": access.is_superuser,
+        "role_id": access.role_id,
+        "role_code": access.role_code,
+        "role_name_zh": access.role_name_zh,
+        "role_rank": access.rank,
+        "data_scope": access.data_scope,
+        "permissions": sorted(access.permissions),
         "permission_level": getattr(user, "permission_level", 1),
         "last_login": user.last_login.isoformat() if user.last_login else None,
         "created_at": user.created_at.isoformat() if user.created_at else None,

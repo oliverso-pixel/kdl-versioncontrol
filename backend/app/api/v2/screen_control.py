@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from ...config import settings
 from ...core.device_commands import SUPERUSER_ONLY_ACTIONS
 from ...core.redis_manager import redis_manager
+from ...core.rbac import UserAccess, require_device_access, require_permission
 from ...core.security import verify_token
 from ...core.utils import get_hkt_now
 from ...database import SessionLocal, get_db
@@ -238,12 +239,13 @@ async def start_screen_capture(
     android_id: str,
     request: ScreenCaptureRequest,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("devices.screen")),
 ):
     """[Admin] 啟動或更新螢幕截取"""
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    require_device_access(access, device)
 
     is_ws_online = android_id in ws_manager.active_devices
     if not is_ws_online and not device.is_online:
@@ -316,12 +318,13 @@ async def start_screen_capture(
 async def stop_screen_capture(
     android_id: str,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("devices.screen")),
 ):
     """[Admin] 停止螢幕截取"""
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    require_device_access(access, device)
 
     screen_stream_manager.cancel_idle_stop(android_id)
 
@@ -361,12 +364,13 @@ async def send_touch_event(
     android_id: str,
     request: TouchEventRequest,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("devices.screen")),
 ):
     """[Admin] 發送觸控事件"""
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    require_device_access(access, device)
 
     if not await screen_stream_manager.is_session_active(android_id):
         raise HTTPException(status_code=400, detail="No active screen session")
@@ -395,12 +399,13 @@ async def send_key_event(
     android_id: str,
     request: KeyEventRequest,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("devices.screen")),
 ):
     """[Admin] 發送按鍵事件"""
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    require_device_access(access, device)
 
     task_id = f"key_{int(get_hkt_now().timestamp()*1000)}"
     command = {
@@ -424,12 +429,13 @@ async def send_text_input(
     android_id: str,
     request: TextInputRequest,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("devices.screen")),
 ):
     """[Admin] 發送文字輸入"""
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    require_device_access(access, device)
 
     task_id = f"input_{int(get_hkt_now().timestamp()*1000)}"
     command = {
@@ -453,12 +459,13 @@ async def send_swipe_gesture(
     android_id: str,
     request: SwipeGestureRequest,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("devices.screen")),
 ):
     """[Admin] 發送滑動手勢"""
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    require_device_access(access, device)
 
     task_id = f"swipe_{int(get_hkt_now().timestamp()*1000)}"
     command = {
@@ -486,12 +493,13 @@ async def send_gesture(
     android_id: str,
     request: GestureRequest,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("devices.screen")),
 ):
     """[Admin] 發送統一手勢（tap / long-press / swipe / drag / multi-touch）。"""
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    require_device_access(access, device)
 
     if not await screen_stream_manager.is_session_active(android_id):
         raise HTTPException(status_code=400, detail="No active screen session")
@@ -529,12 +537,13 @@ async def send_gesture(
 async def get_screen_status(
     android_id: str,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("devices.view", "devices.screen")),
 ):
     """取得螢幕控制狀態"""
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    require_device_access(access, device)
 
     session_data = (
         screen_stream_manager.active_sessions.get(android_id)

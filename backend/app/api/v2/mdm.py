@@ -9,6 +9,12 @@ from datetime import datetime, time, date, timedelta
 from ...database import get_db, get_mssql_db
 from ...config import settings
 from ...core.security import verify_token, verify_api_key
+from ...core.rbac import (
+    UserAccess,
+    filter_devices_query,
+    require_device_access,
+    require_permission,
+)
 from ...core.utils import (
     get_hkt_now, hkt_naive_now, hkt_naive_to_epoch_ms,
     hkt_naive_to_iso, parse_scheduled_at_hkt,
@@ -132,13 +138,14 @@ async def screen_control(
     action: str,  # "start_capture" | "stop_capture" | "tap" | "swipe" | "key"
     params: dict = {},
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("devices.screen")),
 ):
     """遠端螢幕控制"""
     
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    require_device_access(access, device)
     
     task_id = f"screen_{int(get_hkt_now().timestamp()*1000)}"
     
@@ -1453,17 +1460,25 @@ async def send_admin_command(
     android_id: str,
     command: dict,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("devices.control", "devices.security_ops")),
 ):
     """管理員後台發送指令給 MDM，並寫入 Command History"""
     
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    require_device_access(access, device)
 
-    if command.get("action") == "DC_switch_wifi" and command.get("wifi_profile_id") not in (None, ""):
-        if not token_payload.get("is_superuser"):
-            raise HTTPException(status_code=403, detail="Only a superuser can send this command")
+    req_action = command.get("action")
+    is_sql_req = req_action == "get_app_data" and command.get("query") == "sql_query"
+    needs_sec_ops = (req_action in SUPERUSER_ONLY_ACTIONS) or is_sql_req
+    if needs_sec_ops:
+        if not access.has_permission("devices.security_ops"):
+            raise HTTPException(status_code=403, detail="您沒有執行此高風險裝置指令的權限")
+    elif not access.has_permission("devices.control"):
+        raise HTTPException(status_code=403, detail="您沒有發送裝置控制指令的權限")
+
+    if req_action == "DC_switch_wifi" and command.get("wifi_profile_id") not in (None, ""):
         try:
             profile_id = int(command["wifi_profile_id"])
         except (TypeError, ValueError):
@@ -1482,9 +1497,14 @@ async def send_admin_command(
                 raise HTTPException(status_code=500, detail=str(exc))
 
     # 規則檢查（誰可以發、格式），並取得一份「可安全寫入歷史」的副本（密碼/密鑰已遮蔽）
+    operator_ctx = {
+        "sub": access.username,
+        "is_superuser": access.is_superuser,
+        "allow_security_ops": access.has_permission("devices.security_ops"),
+    }
     uses_nonce = command.get("action") in SUPERUSER_ONLY_ACTIONS
     try:
-        command, history_command = prepare_admin_command(command, token_payload, {
+        command, history_command = prepare_admin_command(command, operator_ctx, {
             "android_id": android_id,
             "public_key": ws_manager.reset_public_key.get(android_id),
             "nonce": ws_manager.reset_nonce.get(android_id),
@@ -1582,7 +1602,7 @@ async def get_device_command_result(
     android_id: str,
     task_id: str,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("devices.view")),
 ):
     """Return every device_command_results row for one task_id, newest first.
 
@@ -1594,6 +1614,7 @@ async def get_device_command_result(
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    require_device_access(access, device)
 
     rows = db.execute(text("""
         SELECT id, task_id, action, result_data, created_at
@@ -1653,12 +1674,13 @@ async def get_device_command_history(
     limit: int = Query(50, ge=1, le=200),
     exclude_input: bool = Query(True),
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("devices.view")),
 ):
     """[Web Panel] 查詢指定設備的指令執行歷史與待派送/待 ACK 佇列"""
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    require_device_access(access, device)
 
     where_clauses = ["device_id = :d_id"]
     params = {"d_id": device.id, "lim": limit}
@@ -1868,7 +1890,7 @@ async def get_store_app_details(
 @router.get("/admin/store/apps")
 async def get_admin_store_apps(
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)  # 使用 JWT Token 驗證
+    access: UserAccess = Depends(require_permission("store.view", "devices.view", "users.view")),
 ):
     """
     [Web Panel] 獲取應用程式商城首頁 (所有 App 列表)
@@ -1904,7 +1926,7 @@ async def get_admin_store_apps(
 async def get_admin_store_app_details(
     app_id: str,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)  # 使用 JWT Token 驗證
+    access: UserAccess = Depends(require_permission("store.view", "devices.view", "users.view")),
 ):
     """
     [Web Panel] 取得單一 App 的詳細資訊
@@ -1980,7 +2002,7 @@ async def get_admin_store_app_details(
 async def get_dashboard_app_version_distribution(
     include_inactive: bool = Query(False, description="是否包含已停用裝置"),
     db: Session = Depends(get_db),
-    token: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("dashboard.view")),
 ):
     """
     [Web Panel] 統計現有裝置上各企業 App 的已安裝版本比例與對應裝置清單。
@@ -2016,6 +2038,21 @@ async def get_dashboard_app_version_distribution(
     dept_map = {dept.dept_code: dept for dept in db.query(Department).all()}
 
     active_filter = "" if include_inactive else "AND d.is_active = 1"
+    scope_filter = ""
+    sql_params: Dict[str, Any] = {}
+    if not access.is_superuser and access.data_scope == "department":
+        if access.department_code:
+            scope_filter = "AND d.department_code = :scope_dept"
+            sql_params["scope_dept"] = access.department_code
+        else:
+            scope_filter = "AND 1 = 0"
+    elif not access.is_superuser and access.data_scope == "self":
+        if access.user_id is not None:
+            scope_filter = "AND d.assigned_user_id = :scope_uid"
+            sql_params["scope_uid"] = access.user_id
+        else:
+            scope_filter = "AND 1 = 0"
+
     rows = db.execute(text(f"""
         SELECT
             dia.application_id AS app_pk,
@@ -2034,9 +2071,9 @@ async def get_dashboard_app_version_distribution(
         FROM device_installed_apps dia
         JOIN devices d ON d.id = dia.device_id
         JOIN applications a ON a.id = dia.application_id
-        WHERE a.is_active = 1 {active_filter}
+        WHERE a.is_active = 1 {active_filter} {scope_filter}
         ORDER BY d.notes ASC, d.device_model ASC, d.android_id ASC
-    """)).fetchall()
+    """), sql_params).fetchall()
 
     grouped: Dict[int, Dict[str, Any]] = {}
     for row in rows:
@@ -2126,10 +2163,15 @@ async def get_dashboard_app_version_distribution(
 # ----------------- installed-apps location-history ----------------- #
 
 @router.get("/admin/devices/{android_id}/installed-apps")
-async def get_device_installed_apps(android_id: str, db: Session = Depends(get_db), token: dict = Depends(verify_token)):
+async def get_device_installed_apps(
+    android_id: str,
+    db: Session = Depends(get_db),
+    access: UserAccess = Depends(require_permission("devices.view")),
+):
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    require_device_access(access, device)
         
     query = text("""
         SELECT a.app_id, a.name, dia.current_version_code, dia.installed_at 
@@ -2146,13 +2188,14 @@ async def get_device_location_history(
     limit: int = 50,
     target_date: Optional[date] = Query(None, alias="date"),
     db: Session = Depends(get_db),
-    token: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("devices.view")),
 ):
     """不帶 date：最新 limit 筆；帶 date=YYYY-MM-DD：該日全部軌跡 (上限 1000 筆)，由早到晚。
     時間以 gps_time (實際定位時刻) 為準，沒有才用 created_at，補送的離線點才會落在正確日期。"""
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    require_device_access(access, device)
 
     if target_date is not None:
         day_start = datetime.combine(target_date, time.min)
@@ -2201,12 +2244,13 @@ async def get_device_battery_history(
     hours: int = Query(24, ge=1, le=720),
     limit: int = Query(600, ge=10, le=2000),
     db: Session = Depends(get_db),
-    token: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("devices.view")),
 ):
     """[V2 Web Panel] 取得設備電量走勢資料（包含離線補送點與當時 Wi-Fi SSID）"""
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    require_device_access(access, device)
 
     if target_date is not None:
         day_start = datetime.combine(target_date, time.min)
@@ -2266,7 +2310,7 @@ async def get_mssql_location_history(
     android_id: str, 
     target_date: date = Query(..., description="查詢日期，格式 YYYY-MM-DD"),
     db: Session = Depends(get_db), 
-    token: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("devices.view")),
 ):
     """[V2 Web Panel] 從 MSSQL 取得指定日期的 GPS 軌跡"""
     
@@ -2276,6 +2320,7 @@ async def get_mssql_location_history(
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    require_device_access(access, device)
         
     mssql_db = next(get_mssql_db())
     if not mssql_db:
@@ -2316,11 +2361,14 @@ def _fmt_user_display(u: Optional[AdminUser]) -> Optional[str]:
 
 
 @router.get("/admin/devices")
-async def get_all_devices_v2(db: Session = Depends(get_db), token: dict = Depends(verify_token)):
+async def get_all_devices_v2(
+    db: Session = Depends(get_db),
+    access: UserAccess = Depends(require_permission("devices.view", "dashboard.view", "notifications.view", "wifi.view")),
+):
 
-    """[V2 Web Panel] 取得所有裝置 (包含停用與離線)，供後台清單與篩選使用"""
+    """[V2 Web Panel] 取得所有裝置 (依使用者權限範圍過濾)，供後台清單與篩選使用"""
     
-    devices = db.query(Device).order_by(Device.last_check_time.desc()).all()
+    devices = filter_devices_query(db.query(Device), access).order_by(Device.last_check_time.desc()).all()
     dept_map = {dept.dept_code: dept for dept in db.query(Department).all()}
     user_map = {u.id: u for u in db.query(AdminUser).all()}
     result = []
@@ -2382,7 +2430,7 @@ async def get_device_app_config(
     android_id: str,
     app_id: str,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("devices.view")),
 ):
 
     """[Web Panel] 取得指定設備的指定 App 設定 (附 updated_at 供同步 badge 顯示)"""
@@ -2390,6 +2438,7 @@ async def get_device_app_config(
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    require_device_access(access, device)
 
     query = text(
         "SELECT config_data, updated_at FROM device_app_configs "
@@ -2409,13 +2458,14 @@ async def update_device_app_config(
     target_app_id: str, 
     config_data: dict,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("devices.control")),
 ):
     """[Web Panel] 修改設定並推播給線上設備"""
     
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    require_device_access(access, device)
         
     # 寫入資料庫
     config_json = json.dumps(config_data)
@@ -2518,7 +2568,7 @@ class SendNotificationRequest(BaseModel):
 async def send_mdm_notification(
     req: SendNotificationRequest,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("notifications.send")),
 ):
     """推送訊息通知到 App 與/或 Web（支援全部裝置、指定裝置、某部門或某用戶、生效日期時間與即時撤回）。"""
     title = (req.title or "").strip()
@@ -2562,14 +2612,16 @@ async def send_mdm_notification(
         raise HTTPException(status_code=422, detail="結束生效時間必須晚於目前時間")
 
     expires_in_seconds = max(60, int((eff_end - now_naive).total_seconds()))
-    sender_username = str(token_payload.get("sub") or token_payload.get("username") or "admin")
-    sender_uid = token_payload.get("user_id")
-    sender_user = None
-    if sender_uid is not None:
-        sender_user = db.query(AdminUser).filter(AdminUser.id == sender_uid).first()
-    if sender_user is None and sender_username:
-        sender_user = db.query(AdminUser).filter(AdminUser.username == sender_username).first()
-    sender_display_name = _fmt_user_display(sender_user) or sender_username
+    sender_username = access.username
+    sender_display_name = access.display_name or sender_username
+
+    if not access.is_superuser and access.data_scope == "department":
+        if target_type == "all":
+            raise HTTPException(status_code=403, detail="部門主管僅能推播給所屬部門裝置或人員")
+        if target_type == "department":
+            req_dept = (req.department_code or "").strip()
+            if req_dept and access.department_code and req_dept.lower() != access.department_code.lower():
+                raise HTTPException(status_code=403, detail="僅能推播通知給所屬部門")
 
     target_value = None
     target_label = None
@@ -2589,6 +2641,10 @@ async def send_mdm_notification(
             Device.is_active == True,
             Device.android_id.in_(unique_ids)
         ).all()
+        if not access.is_superuser and access.data_scope == "department":
+            my_dc = (access.department_code or "").strip().lower()
+            if any((d.department_code or "").strip().lower() != my_dc for d in targets):
+                raise HTTPException(status_code=403, detail="所選裝置包含非您所屬部門的設備")
         target_value = json.dumps(unique_ids, ensure_ascii=False)
         if len(targets) == 1:
             d0 = targets[0]
@@ -2596,7 +2652,7 @@ async def send_mdm_notification(
         else:
             target_label = f"指定裝置 ({len(targets)} 台)"
     elif target_type == "department":
-        dept_code = (req.department_code or "").strip()
+        dept_code = (req.department_code or (access.department_code if access.data_scope == "department" else "") or "").strip()
         if not dept_code:
             raise HTTPException(status_code=422, detail="請選擇目標部門")
         dept = db.query(Department).filter(Department.dept_code == dept_code).first()
@@ -2615,6 +2671,14 @@ async def send_mdm_notification(
         target_user = db.query(AdminUser).filter(AdminUser.id == req.user_id).first()
         if not target_user:
             raise HTTPException(status_code=404, detail="找不到指定用戶")
+        if not access.is_superuser and access.data_scope == "department":
+            t_dc = (target_user.department_code or "").strip().lower()
+            m_dc = (access.department_code or "").strip().lower()
+            if not (
+                (access.dept_id is not None and target_user.dept_id == access.dept_id)
+                or (m_dc and t_dc == m_dc)
+            ):
+                raise HTTPException(status_code=403, detail="僅能推播給所屬部門人員")
         target_value = str(target_user.id)
         target_label = f"用戶：{_fmt_user_display(target_user)}"
         if send_to_app:
@@ -2734,14 +2798,14 @@ async def send_mdm_notification(
 async def revoke_mdm_notification(
     notification_id: int,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("notifications.revoke")),
 ):
     """手動撤回／提早下架通知（同時停止 Web 端與平板端跑馬燈／緊急廣播及預約提醒）。"""
     noti = db.query(MdmNotification).filter(MdmNotification.id == notification_id).first()
     if not noti:
         raise HTTPException(status_code=404, detail="找不到指定通知")
 
-    operator = str(token_payload.get("sub") or token_payload.get("username") or "admin")
+    operator = access.username
     now_naive = hkt_naive_now()
 
     if not noti.is_revoked:
@@ -2793,7 +2857,7 @@ async def list_mdm_notifications(
     limit: int = Query(50, ge=1, le=200),
     target_type: Optional[str] = Query(None),
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("notifications.view")),
 ):
     """查詢 MDM 推送通知歷史及各狀態統計。"""
     query = db.query(MdmNotification)
@@ -2889,7 +2953,7 @@ async def list_mdm_notifications(
 async def get_notification_deliveries(
     notification_id: int,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token)
+    access: UserAccess = Depends(require_permission("notifications.view")),
 ):
     """查詢單一通知在各目標裝置的送達狀態明細。"""
     noti = db.query(MdmNotification).filter(MdmNotification.id == notification_id).first()
@@ -3138,12 +3202,13 @@ async def get_device_indoor_history(
     target_date: Optional[date] = Query(None, alias="date"),
     limit: int = Query(100, ge=1, le=500),
     db: Session = Depends(get_db),
-    token: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("devices.view")),
 ):
     """[V2 Web Panel] 取得裝置室內定位彙總、最近一次掃描到的周邊 AP 與歷史紀錄"""
     device = db.query(Device).filter(Device.android_id == android_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    require_device_access(access, device)
 
     if target_date is not None:
         day_start = datetime.combine(target_date, time.min)
@@ -3266,7 +3331,7 @@ async def get_device_indoor_history(
 @router.get("/admin/indoor/ap-anchors")
 async def list_indoor_ap_anchors(
     db: Session = Depends(get_db),
-    token: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("devices.view")),
 ):
     """[V2 Web Panel] 列出已設定的 Wi-Fi AP 樓層錨點，並自動彙整裝置掃描到的未標記 AP"""
     anchors = db.query(WifiApAnchor).order_by(
@@ -3373,7 +3438,7 @@ async def list_indoor_ap_anchors(
 async def upsert_indoor_ap_anchor(
     payload: WifiApAnchorPayload,
     db: Session = Depends(get_db),
-    token: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("devices.edit")),
 ):
     """[V2 Web Panel] 新增或更新 Wi-Fi AP 樓層／區域／高度錨點"""
     bssid = _normalize_bssid(payload.bssid)
@@ -3407,7 +3472,7 @@ async def update_indoor_ap_anchor(
     anchor_id: int,
     payload: WifiApAnchorPayload,
     db: Session = Depends(get_db),
-    token: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("devices.edit")),
 ):
     """[V2 Web Panel] 編輯指定 Wi-Fi AP 錨點"""
     anchor = db.query(WifiApAnchor).filter(WifiApAnchor.id == anchor_id).first()
@@ -3447,7 +3512,7 @@ async def update_indoor_ap_anchor(
 async def delete_indoor_ap_anchor(
     anchor_id: int,
     db: Session = Depends(get_db),
-    token: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("devices.edit")),
 ):
     """[V2 Web Panel] 刪除指定 Wi-Fi AP 錨點"""
     anchor = db.query(WifiApAnchor).filter(WifiApAnchor.id == anchor_id).first()
@@ -3513,15 +3578,10 @@ def _serialize_wifi_profile(p: WifiProfile, connected_count: int = 0) -> dict:
     }
 
 
-def _require_superuser(token_payload: dict):
-    if not token_payload.get("is_superuser"):
-        raise HTTPException(status_code=403, detail="僅超級管理員可管理或發佈 Wi-Fi 設定檔")
-
-
 @router.get("/admin/wifi-profiles")
 async def list_wifi_profiles(
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("wifi.view", "wifi.manage")),
 ):
     """[V2 Web Panel] 取得所有 Wi-Fi 設定檔（含密碼加密狀態、驗證狀態與目前連線裝置數）"""
     profiles = db.query(WifiProfile).order_by(WifiProfile.name.asc(), WifiProfile.id.asc()).all()
@@ -3538,10 +3598,9 @@ async def list_wifi_profiles(
 async def create_wifi_profile(
     payload: WifiProfileCreatePayload,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("wifi.manage")),
 ):
-    """[V2 Web Panel] 新增 Wi-Fi 設定檔（僅超級管理員）"""
-    _require_superuser(token_payload)
+    """[V2 Web Panel] 新增 Wi-Fi 設定檔（需 wifi.manage 權限）"""
 
     name = (payload.name or "").strip()
     ssid = (payload.ssid or "").strip()
@@ -3569,7 +3628,7 @@ async def create_wifi_profile(
         description=(payload.description or "").strip() or None,
         is_active=bool(payload.is_active),
         test_status="untested",
-        updated_by=str(token_payload.get("sub") or "admin"),
+        updated_by=access.username,
     )
     db.add(profile)
     db.commit()
@@ -3582,10 +3641,9 @@ async def update_wifi_profile(
     profile_id: int,
     payload: WifiProfileUpdatePayload,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("wifi.manage")),
 ):
     """[V2 Web Panel] 編輯 Wi-Fi 設定檔；若修改 SSID / 加密方式 / 密碼，自動重設為待驗證狀態"""
-    _require_superuser(token_payload)
 
     profile = db.query(WifiProfile).filter(WifiProfile.id == profile_id).first()
     if not profile:
@@ -3619,7 +3677,7 @@ async def update_wifi_profile(
     profile.security_type = sec_type
     profile.description = (payload.description or "").strip() or None
     profile.is_active = bool(payload.is_active)
-    profile.updated_by = str(token_payload.get("sub") or "admin")
+    profile.updated_by = access.username
 
     if credentials_changed:
         profile.test_status = "untested"
@@ -3637,10 +3695,9 @@ async def update_wifi_profile(
 async def delete_wifi_profile(
     profile_id: int,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("wifi.manage")),
 ):
     """[V2 Web Panel] 刪除 Wi-Fi 設定檔"""
-    _require_superuser(token_payload)
 
     profile = db.query(WifiProfile).filter(WifiProfile.id == profile_id).first()
     if not profile:
@@ -3717,10 +3774,9 @@ async def test_wifi_profile_on_device(
     profile_id: int,
     payload: WifiProfileTestPayload,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("wifi.manage")),
 ):
     """[V2 Web Panel] 在單一台測試裝置試連此 Wi-Fi 設定檔（Canary Test）"""
-    _require_superuser(token_payload)
 
     profile = db.query(WifiProfile).filter(WifiProfile.id == profile_id).first()
     if not profile:
@@ -3743,7 +3799,7 @@ async def test_wifi_profile_on_device(
         profile=profile,
         plain_password=plain_pw,
         allow_same_ssid=payload.allow_same_ssid,
-        token_payload=token_payload,
+        token_payload={"sub": access.username, "is_superuser": access.is_superuser, "allow_security_ops": True},
         db=db,
         task_prefix="wifitest",
     )
@@ -3771,10 +3827,9 @@ async def deploy_wifi_profile(
     profile_id: int,
     payload: WifiProfileDeployPayload,
     db: Session = Depends(get_db),
-    token_payload: dict = Depends(verify_token),
+    access: UserAccess = Depends(require_permission("wifi.manage")),
 ):
     """[V2 Web Panel] 批次發佈 Wi-Fi 設定檔至指定設備、部門或全部線上設備"""
-    _require_superuser(token_payload)
 
     profile = db.query(WifiProfile).filter(WifiProfile.id == profile_id).first()
     if not profile:
@@ -3820,7 +3875,7 @@ async def deploy_wifi_profile(
             profile=profile,
             plain_password=plain_pw,
             allow_same_ssid=payload.allow_same_ssid,
-            token_payload=token_payload,
+            token_payload={"sub": access.username, "is_superuser": access.is_superuser, "allow_security_ops": True},
             db=db,
             task_prefix="wifideploy",
         )

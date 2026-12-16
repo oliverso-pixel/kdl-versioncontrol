@@ -9,6 +9,7 @@ from .admin_user import AdminUser
 from .notification import MdmNotification, MdmNotificationDelivery, MdmNotificationWebAck
 from .indoor_location import WifiApAnchor
 from .wifi_profile import WifiProfile
+from .rbac import Role, RolePermission, DepartmentRolePolicy
 
 __all__ = [
     "Application", 
@@ -24,4 +25,7 @@ __all__ = [
     "MdmNotificationWebAck",
     "WifiApAnchor",
     "WifiProfile",
+    "Role",
+    "RolePermission",
+    "DepartmentRolePolicy",
 ]

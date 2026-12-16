@@ -420,9 +420,63 @@ class ApiService {
       body: JSON.stringify(payload),
     });
   }
-  // V2 Session Config
+  // V2 Session Config & RBAC
   async getSessionConfig() {
     return this.request('/api/v2/auth/session-config');
+  }
+
+  async getMyPermissions() {
+    return this.request('/api/v2/auth/me/permissions');
+  }
+
+  async getPermissionsCatalog() {
+    return this.request('/api/v2/admin/permissions/catalog');
+  }
+
+  async getRoles() {
+    return this.request('/api/v2/admin/roles');
+  }
+
+  async createRole(data) {
+    return this.request('/api/v2/admin/roles', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async updateRole(roleId, data) {
+    return this.request(`/api/v2/admin/roles/${roleId}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async deleteRole(roleId) {
+    return this.request(`/api/v2/admin/roles/${roleId}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async getDepartmentPolicies(params = {}) {
+    const qs = new URLSearchParams();
+    if (params.dept_id) qs.set('dept_id', String(params.dept_id));
+    if (params.role_id) qs.set('role_id', String(params.role_id));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request(`/api/v2/admin/department-policies${suffix}`);
+  }
+
+  async updateDepartmentPolicies(data) {
+    return this.request('/api/v2/admin/department-policies', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async updateUserRoleDept(userId, data) {
+    return this.request(`/api/v2/admin/users/${userId}/role-dept`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
   }
 
   // V2 Current User Profile
