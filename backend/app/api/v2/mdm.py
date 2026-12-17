@@ -4,7 +4,7 @@ from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 from sqlalchemy import and_, or_, text, func
 from pydantic import BaseModel
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Literal
 from datetime import datetime, time, date, timedelta
 from ...database import get_db, get_mssql_db
 from ...config import settings
@@ -37,6 +37,7 @@ from ...models import (
 )
 from ...models.department import Department
 import json
+import hashlib
 import secrets
 import string
 import logging
@@ -2275,6 +2276,415 @@ async def get_dashboard_app_version_distribution(
 
     result.sort(key=lambda item: (-item["total_installed"], item["name"] or item["app_id"]))
     return {"status": "success", "data": result}
+
+
+def _require_superuser(access: UserAccess) -> None:
+    if not (access.is_superuser or access.role_code == "superadmin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="僅超級管理員可使用此功能",
+        )
+
+
+def _parse_config_dict(raw: Any) -> Optional[Dict[str, Any]]:
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return raw if len(raw) > 0 else None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict) and len(parsed) > 0:
+                return parsed
+        except Exception:
+            return None
+    return None
+
+
+def _canonical_config_key(cfg: Optional[Dict[str, Any]]) -> str:
+    if not cfg:
+        return "unset"
+    canonical = json.dumps(cfg, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:8]
+
+
+def _summarize_config(cfg: Optional[Dict[str, Any]]) -> str:
+    if not cfg:
+        return "無設定資料"
+    parts: List[str] = []
+    for k in sorted(cfg.keys()):
+        v = cfg[k]
+        if isinstance(v, bool):
+            v_str = "true" if v else "false"
+        elif isinstance(v, (dict, list)):
+            v_str = f"({len(v)}項)"
+        else:
+            s = str(v)
+            v_str = s if len(s) <= 22 else f"{s[:19]}..."
+        parts.append(f"{k}={v_str}")
+        if len(parts) >= 3:
+            break
+    suffix = f" 等共 {len(cfg)} 項" if len(cfg) > 3 else ""
+    return f"{', '.join(parts)}{suffix}"
+
+
+@router.get("/admin/dashboard/app-config-distribution")
+async def get_dashboard_app_config_distribution(
+    include_inactive: bool = Query(False, description="是否包含已停用裝置"),
+    db: Session = Depends(get_db),
+    access: UserAccess = Depends(require_permission("dashboard.view")),
+):
+    """
+    [Web Panel · Superuser Only] 統計現有裝置上各企業 App 的 Config 設置比例分佈與對應裝置清單。
+    """
+    _require_superuser(access)
+
+    apps_list = db.query(Application).filter(Application.is_active == True).all()
+    app_by_pk = {a.id: a for a in apps_list}
+    branches_list = db.query(Branch).filter(Branch.is_active == True).all()
+    branch_name_by_id = {b.id: b.branch_name for b in branches_list}
+    dept_map = {dept.dept_code: dept for dept in db.query(Department).all()}
+
+    active_filter = "" if include_inactive else "AND d.is_active = 1"
+
+    rows = db.execute(text(f"""
+        SELECT
+            dia.application_id AS app_pk,
+            dia.current_version_code AS version_code,
+            dia.branch_id AS branch_id,
+            d.id AS device_id,
+            d.android_id AS android_id,
+            d.notes AS notes,
+            d.device_model AS device_model,
+            d.department_code AS department_code,
+            d.is_online AS is_online,
+            d.is_active AS is_active,
+            d.battery_level AS battery_level,
+            d.is_charging AS is_charging,
+            d.charging_type AS charging_type,
+            d.last_check_time AS last_check_time,
+            dac.config_data AS config_data,
+            dac.updated_at AS config_updated_at
+        FROM device_installed_apps dia
+        JOIN devices d ON d.id = dia.device_id
+        JOIN applications a ON a.id = dia.application_id
+        LEFT JOIN device_app_configs dac
+            ON dac.device_id = d.id AND dac.app_id = a.app_id
+        WHERE a.is_active = 1 {active_filter}
+        ORDER BY d.notes ASC, d.device_model ASC, d.android_id ASC
+    """)).fetchall()
+
+    grouped: Dict[int, Dict[str, Any]] = {}
+    for row in rows:
+        app_obj = app_by_pk.get(row.app_pk)
+        if not app_obj:
+            continue
+
+        if row.app_pk not in grouped:
+            default_cfg = _parse_config_dict(app_obj.default_config)
+            grouped[row.app_pk] = {
+                "app_id": app_obj.app_id,
+                "name": app_obj.name,
+                "default_config": default_cfg or {},
+                "default_key": _canonical_config_key(default_cfg) if default_cfg else None,
+                "total_installed": 0,
+                "configs_map": {},
+            }
+
+        bucket = grouped[row.app_pk]
+        bucket["total_installed"] += 1
+
+        parsed_cfg = _parse_config_dict(row.config_data)
+        cfg_key = _canonical_config_key(parsed_cfg)
+
+        if cfg_key not in bucket["configs_map"]:
+            is_default = bool(bucket["default_key"] and cfg_key == bucket["default_key"])
+            bucket["configs_map"][cfg_key] = {
+                "config_key": cfg_key,
+                "is_unset": cfg_key == "unset",
+                "is_default": is_default,
+                "config_data": parsed_cfg or {},
+                "summary": _summarize_config(parsed_cfg),
+                "devices": [],
+            }
+
+        dept = dept_map.get(row.department_code) if row.department_code else None
+        live_chg = ws_manager.charging_status.get(row.android_id) or {}
+        resolved_bat = live_chg.get("battery") if live_chg.get("battery") is not None else row.battery_level
+        resolved_chg = (
+            live_chg.get("is_charging")
+            if "is_charging" in live_chg
+            else (bool(row.is_charging) if row.is_charging is not None else None)
+        )
+        resolved_chg_type = (
+            live_chg.get("charging_type")
+            if live_chg.get("charging_type") is not None
+            else row.charging_type
+        )
+
+        bucket["configs_map"][cfg_key]["devices"].append({
+            "id": row.device_id,
+            "android_id": row.android_id,
+            "notes": row.notes,
+            "device_model": row.device_model,
+            "department_code": row.department_code,
+            "department_name_zh": dept.dept_name_zh if dept else None,
+            "branch_name": branch_name_by_id.get(row.branch_id) if row.branch_id else None,
+            "version_code": row.version_code,
+            "is_online": bool(row.is_online),
+            "is_active": bool(row.is_active),
+            "battery_level": resolved_bat,
+            "is_charging": resolved_chg,
+            "charging_type": resolved_chg_type,
+            "current_wifi": ws_manager.current_wifi.get(row.android_id),
+            "last_check_time": row.last_check_time.isoformat() if row.last_check_time else None,
+            "config_updated_at": row.config_updated_at.isoformat() if row.config_updated_at else None,
+        })
+
+    result = []
+    for _app_pk, bucket in grouped.items():
+        total = bucket["total_installed"]
+        sorted_entries = sorted(
+            bucket["configs_map"].values(),
+            key=lambda c: (-len(c["devices"]), 0 if c["is_default"] else (2 if c["is_unset"] else 1), c["config_key"]),
+        )
+        custom_idx = 0
+        configs_out = []
+        for entry in sorted_entries:
+            if entry["is_unset"]:
+                label = "未設定 / 空設定"
+            elif entry["is_default"]:
+                label = "預設設定 (Default)"
+            else:
+                custom_idx += 1
+                label = f"設定組 #{custom_idx}"
+            cnt = len(entry["devices"])
+            configs_out.append({
+                "config_key": entry["config_key"],
+                "label": label,
+                "is_unset": entry["is_unset"],
+                "is_default": entry["is_default"],
+                "config_data": entry["config_data"],
+                "summary": entry["summary"],
+                "count": cnt,
+                "percentage": round((cnt * 100.0) / total, 1) if total > 0 else 0.0,
+                "devices": entry["devices"],
+            })
+
+        result.append({
+            "app_id": bucket["app_id"],
+            "name": bucket["name"],
+            "default_config": bucket["default_config"],
+            "total_installed": total,
+            "configs": configs_out,
+        })
+
+    result.sort(key=lambda item: (-item["total_installed"], item["name"] or item["app_id"]))
+    return {"status": "success", "data": result}
+
+
+class BulkAppConfigUpdateRequest(BaseModel):
+    app_id: str
+    scope: Literal["all", "single", "selected", "department", "config_group"]
+    android_ids: Optional[List[str]] = None
+    department_codes: Optional[List[str]] = None
+    source_config_key: Optional[str] = None
+    mode: Literal["replace", "merge"] = "replace"
+    config_data: Dict[str, Any]
+    also_update_default_config: bool = False
+    include_inactive: bool = False
+
+
+@router.post("/admin/dashboard/app-configs/bulk-update")
+async def bulk_update_app_configs(
+    req: BulkAppConfigUpdateRequest,
+    db: Session = Depends(get_db),
+    access: UserAccess = Depends(require_permission("devices.control")),
+):
+    """[Web Panel · Superuser Only] 統一、單一、多選、按部門或按設定群組批次更新並推播 App Config"""
+    _require_superuser(access)
+
+    app_obj = db.query(Application).filter(
+        Application.app_id == req.app_id,
+        Application.is_active == True,
+    ).first()
+    if not app_obj:
+        raise HTTPException(status_code=404, detail="找不到指定的應用程式")
+
+    if not isinstance(req.config_data, dict):
+        raise HTTPException(status_code=422, detail="config_data 必須為 JSON 物件")
+
+    active_filter = "" if req.include_inactive else "AND d.is_active = 1"
+
+    rows = db.execute(text(f"""
+        SELECT
+            d.id AS device_id,
+            d.android_id AS android_id,
+            d.department_code AS department_code,
+            dac.config_data AS config_data
+        FROM device_installed_apps dia
+        JOIN devices d ON d.id = dia.device_id
+        LEFT JOIN device_app_configs dac
+            ON dac.device_id = d.id AND dac.app_id = :app_id
+        WHERE dia.application_id = :app_pk {active_filter}
+        ORDER BY d.id ASC
+    """), {"app_pk": app_obj.id, "app_id": app_obj.app_id}).fetchall()
+
+    target_device_ids: List[int] = []
+    existing_cfg_by_id: Dict[int, Optional[Dict[str, Any]]] = {}
+
+    if req.scope == "all":
+        for r in rows:
+            target_device_ids.append(r.device_id)
+            existing_cfg_by_id[r.device_id] = _parse_config_dict(r.config_data)
+
+    elif req.scope in ("single", "selected"):
+        wanted = [aid.strip() for aid in (req.android_ids or []) if isinstance(aid, str) and aid.strip()]
+        if req.scope == "single":
+            if len(wanted) != 1:
+                raise HTTPException(status_code=422, detail="單一裝置更新需指定 1 個 android_id")
+        elif not wanted:
+            raise HTTPException(status_code=422, detail="請至少選擇一台目標裝置")
+
+        wanted_set = set(wanted)
+        row_by_aid = {r.android_id: r for r in rows}
+        for aid in wanted:
+            if aid in row_by_aid:
+                r = row_by_aid[aid]
+                target_device_ids.append(r.device_id)
+                existing_cfg_by_id[r.device_id] = _parse_config_dict(r.config_data)
+            elif req.scope == "single":
+                d_row = db.query(Device).filter(Device.android_id == aid).first()
+                if d_row:
+                    cfg_row = db.execute(
+                        text("SELECT config_data FROM device_app_configs WHERE device_id = :d_id AND app_id = :a_id"),
+                        {"d_id": d_row.id, "a_id": app_obj.app_id},
+                    ).first()
+                    target_device_ids.append(d_row.id)
+                    existing_cfg_by_id[d_row.id] = _parse_config_dict(cfg_row[0]) if cfg_row else None
+
+    elif req.scope == "department":
+        codes = [c.strip() for c in (req.department_codes or []) if isinstance(c, str) and c.strip()]
+        if not codes:
+            raise HTTPException(status_code=422, detail="請至少選擇一個部門群組")
+        code_set = set(codes)
+        include_unassigned = "__unassigned__" in code_set
+        for r in rows:
+            dc = (r.department_code or "").strip()
+            if (not dc and include_unassigned) or (dc and dc in code_set):
+                target_device_ids.append(r.device_id)
+                existing_cfg_by_id[r.device_id] = _parse_config_dict(r.config_data)
+
+    elif req.scope == "config_group":
+        src_key = (req.source_config_key or "").strip()
+        if not src_key:
+            raise HTTPException(status_code=422, detail="請指定來源設定群組 config_key")
+        for r in rows:
+            parsed_existing = _parse_config_dict(r.config_data)
+            if _canonical_config_key(parsed_existing) == src_key:
+                target_device_ids.append(r.device_id)
+                existing_cfg_by_id[r.device_id] = parsed_existing
+
+    if not target_device_ids:
+        raise HTTPException(status_code=400, detail="找不到符合條件的目標裝置")
+
+    # Deduplicate preserving order
+    seen_ids = set()
+    unique_device_ids: List[int] = []
+    for did in target_device_ids:
+        if did not in seen_ids:
+            seen_ids.add(did)
+            unique_device_ids.append(did)
+
+    devices = db.query(Device).filter(Device.id.in_(unique_device_ids)).all()
+    device_by_id = {d.id: d for d in devices}
+
+    pushed_online = 0
+    queued_offline = 0
+    results_out: List[Dict[str, Any]] = []
+    now_ms = int(get_hkt_now().timestamp() * 1000)
+
+    for did in unique_device_ids:
+        device = device_by_id.get(did)
+        if not device:
+            continue
+
+        existing_cfg = existing_cfg_by_id.get(did) or {}
+        final_config = {**existing_cfg, **req.config_data} if req.mode == "merge" else dict(req.config_data)
+        config_json = json.dumps(final_config, ensure_ascii=False)
+
+        db.execute(text("""
+            INSERT INTO device_app_configs (device_id, app_id, config_data, updated_at)
+            VALUES (:d_id, :a_id, :conf, NOW())
+            ON DUPLICATE KEY UPDATE config_data = :conf, updated_at = NOW()
+        """), {"d_id": device.id, "a_id": app_obj.app_id, "conf": config_json})
+        db.commit()
+
+        task_id = f"bcfg_{now_ms}_{device.id}"
+        payload = {
+            "task_id": task_id,
+            "action": "update_config",
+            "target_app": app_obj.app_id,
+            "data": final_config,
+        }
+        pushed = await queue_or_send_command(db, device, payload, wait_for_ack=True)
+        if pushed:
+            pushed_online += 1
+        else:
+            queued_offline += 1
+
+        try:
+            db.execute(text("""
+                INSERT INTO device_command_results (device_id, task_id, action, result_data, created_at)
+                VALUES (:d_id, :t_id, :act, :res, NOW())
+            """), {
+                "d_id": device.id,
+                "t_id": task_id,
+                "act": "update_config",
+                "res": json.dumps({
+                    "status": "sent" if pushed else "offline_queued",
+                    "target_app": app_obj.app_id,
+                    "bulk_scope": req.scope,
+                    "mode": req.mode,
+                    "operator": access.username,
+                    "config_data": final_config,
+                }, ensure_ascii=False),
+            })
+            db.commit()
+        except Exception as e:
+            db.rollback()
+            logger.error(f"寫入 Command History 失敗 (bulk update_config): {e}")
+
+        results_out.append({
+            "android_id": device.android_id,
+            "pushed": pushed,
+            "task_id": task_id,
+        })
+
+    if req.also_update_default_config:
+        app_obj.default_config = dict(req.config_data)
+        app_obj.updated_at = get_hkt_now()
+        db.commit()
+
+    logger.info(
+        f"⚙️ [Bulk Config] operator={access.username} app={app_obj.app_id} scope={req.scope} "
+        f"mode={req.mode} targets={len(results_out)} online={pushed_online} queued={queued_offline}"
+    )
+
+    return {
+        "status": "success",
+        "app_id": app_obj.app_id,
+        "scope": req.scope,
+        "mode": req.mode,
+        "total_targets": len(results_out),
+        "pushed_online": pushed_online,
+        "queued_offline": queued_offline,
+        "default_config_updated": bool(req.also_update_default_config),
+        "results": results_out,
+    }
 
 
 # ----------------- installed-apps location-history ----------------- #

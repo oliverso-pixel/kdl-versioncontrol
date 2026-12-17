@@ -342,6 +342,15 @@ class ApiService {
   async getAppVersionDistribution(includeInactive = false) {
     return this.request(`/api/v2/admin/dashboard/app-version-distribution?include_inactive=${includeInactive}`);
   }
+  async getAppConfigDistribution(includeInactive = false) {
+    return this.request(`/api/v2/admin/dashboard/app-config-distribution?include_inactive=${includeInactive}`);
+  }
+  async bulkUpdateAppConfigs(payload) {
+    return this.request('/api/v2/admin/dashboard/app-configs/bulk-update', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
   async createUser(data) { return this.request('/api/v2/admin/users', { method: 'POST', body: JSON.stringify(data) }); }
   async deleteUser(userId) { return this.request(`/api/v2/admin/users/${userId}`, { method: 'DELETE' }); }
   async toggleUserActiveStatus(userId) { return this.request(`/api/v2/admin/users/${userId}/toggle-active`, { method: 'PATCH' }); }

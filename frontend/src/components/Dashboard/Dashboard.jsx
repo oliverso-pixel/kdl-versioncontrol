@@ -5,6 +5,8 @@ import {
   ChevronLeft, ChevronRight, Zap
 } from 'lucide-react';
 import api from '../../services/api';
+import AuthUser from '../../models/AuthUser';
+import AppConfigDistributionSection from './AppConfigDistributionSection';
 
 const VERSION_PAGE_SIZE = 2;
 
@@ -141,11 +143,15 @@ const VersionPieChart = ({ appItem, onSelectVersion }) => {
 };
 
 const Dashboard = ({ onNavigate }) => {
+  const authUser = AuthUser.fromStorage();
+  const isSuperuser = authUser.isSuperuser || authUser.roleCode === 'superadmin';
+
   const [devices, setDevices] = useState([]);
   const [apps, setApps] = useState([]);
   const [departments, setDepartments] = useState([]);
   const [statsSummary, setStatsSummary] = useState(null);
   const [appVersionDist, setAppVersionDist] = useState([]);
+  const [appConfigDist, setAppConfigDist] = useState([]);
   const [loading, setLoading] = useState(true);
   const [lastUpdated, setLastUpdated] = useState(null);
 
@@ -165,31 +171,38 @@ const Dashboard = ({ onNavigate }) => {
   const fetchDashboardData = async () => {
     setLoading(true);
     try {
-      const [devicesRes, appsRes, deptRes, statsRes, distRes] = await Promise.all([
+      const [devicesRes, appsRes, deptRes, statsRes, distRes, cfgDistRes] = await Promise.all([
         api.getAllDevicesV2().catch(() => []),
         api.getStoreApps().catch(() => ({ data: [] })),
         api.getDepartments().catch(() => []),
         api.getStatistics('week').catch(() => null),
         api.getAppVersionDistribution(false).catch(() => ({ data: [] })),
+        isSuperuser
+          ? api.getAppConfigDistribution(false).catch(() => ({ data: [] }))
+          : Promise.resolve({ data: [] }),
       ]);
 
       setDevices(Array.isArray(devicesRes) ? devicesRes : []);
 
       const allApps = Array.isArray(appsRes?.data) ? appsRes.data : [];
       const allDist = Array.isArray(distRes?.data) ? distRes.data : [];
+      const allCfgDist = Array.isArray(cfgDistRes?.data) ? cfgDistRes.data : [];
       const storedAppIdList = localStorage.getItem('appId');
       if (storedAppIdList) {
         try {
           const allowed = JSON.parse(storedAppIdList);
           setApps(Array.isArray(allowed) ? allApps.filter((a) => allowed.includes(a.app_id)) : allApps);
           setAppVersionDist(Array.isArray(allowed) ? allDist.filter((a) => allowed.includes(a.app_id)) : allDist);
+          setAppConfigDist(Array.isArray(allowed) ? allCfgDist.filter((a) => allowed.includes(a.app_id)) : allCfgDist);
         } catch {
           setApps(allApps);
           setAppVersionDist(allDist);
+          setAppConfigDist(allCfgDist);
         }
       } else {
         setApps(allApps);
         setAppVersionDist(allDist);
+        setAppConfigDist(allCfgDist);
       }
 
       if (Array.isArray(deptRes)) setDepartments(deptRes);
@@ -623,6 +636,16 @@ const Dashboard = ({ onNavigate }) => {
           </div>
         )}
       </div>
+
+      {/* App Config Distribution Section (Superuser Only) */}
+      {isSuperuser && (
+        <AppConfigDistributionSection
+          appConfigDist={appConfigDist}
+          departments={departments}
+          onNavigate={onNavigate}
+          onRefresh={fetchDashboardData}
+        />
+      )}
 
       {/* Two-Column Analytics Row */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
