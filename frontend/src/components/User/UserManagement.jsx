@@ -171,7 +171,7 @@ const UserManagement = () => {
           ? null
           : (newUser.dept_id ? Number(newUser.dept_id) : (myDeptId ? Number(myDeptId) : null)),
         dept_code: targetIsSuper ? null : departmentCode,
-        app_id: newUser.app_id || [],
+        app_id: newUser.app_id === null ? null : (newUser.app_id || []),
       };
       await api.createUser(payload);
       setShowCreateModal(false);
@@ -364,6 +364,29 @@ const UserManagement = () => {
     }
   };
 
+  const handleSetAppPermissionsNull = async () => {
+    if (!editingUser) return;
+    if (!window.confirm(
+      `確定要將「${getDisplayName(editingUser)}」的授權應用程式清單設為 NULL（不限制，可存取全部 App）嗎？\n修改後需請該帳號重新登入才會生效。`
+    )) return;
+
+    try {
+      await api.updateUserAppPermissions(editingUser.id, null);
+      setIsPermissionModalOpen(false);
+      setEditingUser(null);
+
+      if (typeof fetchUsers === 'function') {
+        await fetchUsers();
+      }
+
+      alert('已將授權應用程式清單設為 NULL（不限制，可存取全部 App）。請提醒該帳號重新登入生效。');
+    } catch (err) {
+      console.error("設為 NULL 失敗:", err);
+      const errorDetail = err.response?.data?.detail || err.message || '請稍後再試。';
+      alert(`設定失敗：${errorDetail}`);
+    }
+  };
+
   const filteredUsers = (users || []).filter((user) => {
     const q = (searchTerm || '').trim().toLowerCase();
     if (!q) return true;
@@ -468,16 +491,35 @@ const UserManagement = () => {
                   <div className="mt-4 space-y-4">
 
                     <div className="relative mb-4">
-                      <label className="block text-sm font-medium text-gray-700 mb-1">
-                        所屬 App 專案 (選填，可多選)
-                      </label>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="block text-sm font-medium text-gray-700">
+                          所屬 App 專案 (選填，可多選)
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNewUser({ ...newUser, app_id: null });
+                            setIsAppMenuOpen(false);
+                          }}
+                          className={`text-xs px-2 py-0.5 rounded border transition ${
+                            newUser.app_id === null
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-300 font-semibold'
+                              : 'bg-gray-50 text-gray-600 border-gray-300 hover:bg-gray-100'
+                          }`}
+                        >
+                          設為 NULL（不限制）
+                        </button>
+                      </div>
 
                       <div
                         className="mt-1 p-2 border border-gray-300 rounded-md bg-white text-sm cursor-pointer min-h-[38px] flex flex-wrap gap-1 items-center justify-between shadow-sm"
                         onClick={() => setIsAppMenuOpen(!isAppMenuOpen)}
                       >
                         <div className="flex flex-wrap gap-1 items-center flex-1">
-                          {(newUser.app_id || []).length === 0 && (
+                          {newUser.app_id === null && (
+                            <span className="block text-xs font-semibold text-emerald-700">NULL（不限制，可存取全部 App）</span>
+                          )}
+                          {Array.isArray(newUser.app_id) && newUser.app_id.length === 0 && (
                             <span className="block text-sm font-medium text-gray-700">-- 請選擇已存在的應用程式 --</span>
                           )}
                           {(newUser.app_id || []).map(id => {
@@ -831,6 +873,17 @@ const UserManagement = () => {
               <p className="text-sm text-gray-500 mt-1">
                 正在編輯使用者：<span className="font-semibold text-gray-700">{getDisplayName(editingUser)}</span>
               </p>
+              <div className="mt-2">
+                {editingUser.app_id_is_null ? (
+                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                    目前設定：NULL（不限制，可存取全部 App）
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                    目前設定：已限定 {(editingUser.app_id || []).length} 個 App
+                  </span>
+                )}
+              </div>
             </div>
 
             {/* App 列表複選框區域 */}
@@ -859,24 +912,34 @@ const UserManagement = () => {
             </div>
 
             {/* 按鈕操作區域 */}
-            <div className="flex justify-end space-x-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  setIsPermissionModalOpen(false);
-                  setEditingUser(null);
-                }}
-                className="permission-modal-secondary-button"
+                onClick={handleSetAppPermissionsNull}
+                className="px-3 py-2 rounded-md text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-300 hover:bg-emerald-100 transition"
+                title="清空為 NULL，使此帳號不限制可檢視與管理的 App"
               >
-                取消
+                設為 NULL（不限制全部 App）
               </button>
-              <button
-                type="button"
-                onClick={handleSavePermissions}
-                className="permission-modal-primary-button"
-              >
-                確認儲存
-              </button>
+              <div className="flex items-center space-x-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsPermissionModalOpen(false);
+                    setEditingUser(null);
+                  }}
+                  className="permission-modal-secondary-button"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSavePermissions}
+                  className="permission-modal-primary-button"
+                >
+                  確認儲存
+                </button>
+              </div>
             </div>
 
           </div>

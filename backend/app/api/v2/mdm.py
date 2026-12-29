@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect, Query, Request
+from starlette.websockets import WebSocketState
 from fastapi.responses import JSONResponse
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
@@ -171,6 +172,13 @@ async def screen_control(
 
 # ----------------- WebSocket Manager ----------------- #
 
+def _is_ws_connected(websocket: WebSocket) -> bool:
+    return (
+        websocket.application_state == WebSocketState.CONNECTED
+        and websocket.client_state == WebSocketState.CONNECTED
+    )
+
+
 class DeviceWSManager:
     def __init__(self):
         self.active_devices: Dict[str, WebSocket] = {}
@@ -192,14 +200,18 @@ class DeviceWSManager:
     async def connect(self, websocket: WebSocket, android_id: str, db: Session):
         await websocket.accept()
         old = self.active_devices.get(android_id)
-        if old is not None and old is not websocket:
+        self.active_devices[android_id] = websocket
+        if old is not None and old is not websocket and old.application_state == WebSocketState.CONNECTED:
             try:
                 await old.close(code=1000)
             except Exception:
                 pass
-        self.active_devices[android_id] = websocket
-        db.execute(text("UPDATE devices SET is_online = 1, last_check_time = NOW() WHERE android_id = :aid"), {"aid": android_id})
-        db.commit()
+        if self.active_devices.get(android_id) is websocket:
+            db.execute(text("UPDATE devices SET is_online = 1, last_check_time = NOW() WHERE android_id = :aid"), {"aid": android_id})
+            db.commit()
+
+    def is_current(self, android_id: str, websocket: WebSocket) -> bool:
+        return self.active_devices.get(android_id) is websocket
 
     def disconnect(self, android_id: str, db: Session = None, websocket: WebSocket = None):
         current = self.active_devices.get(android_id)
@@ -218,14 +230,25 @@ class DeviceWSManager:
         if websocket is None:
             logger.warning(f"⚠️ [WS 指令發送失敗] 設備不在線: {android_id}")
             return False
+        if not _is_ws_connected(websocket):
+            logger.warning(f"⚠️ [WS 指令發送失敗] 連線已關閉: {android_id}")
+            if self.active_devices.get(android_id) is websocket:
+                self.active_devices.pop(android_id, None)
+            return False
         try:
             await websocket.send_json(command)
             logger.info(f"📤 [WS 指令已發送] 設備: {android_id} | 指令: {command.get('action')}")
             return True
+        except (WebSocketDisconnect, RuntimeError) as e:
+            logger.warning(f"⚠️ [WS 指令發送失敗] 連線已中斷 | 設備: {android_id} | {e}")
+            if self.active_devices.get(android_id) is websocket:
+                self.active_devices.pop(android_id, None)
+            return False
         except Exception as e:
             logger.error(f"❌ [WS 指令發送異常] 設備: {android_id} | 錯誤: {e}")
             # 連線已失效，清掉它
-            self.active_devices.pop(android_id, None)
+            if self.active_devices.get(android_id) is websocket:
+                self.active_devices.pop(android_id, None)
             return False
 
 ws_manager = DeviceWSManager()
@@ -598,9 +621,6 @@ async def device_websocket(
         await websocket.close(code=1008)
         return
 
-    await ws_manager.connect(websocket, android_id, db)
-
-
     def _cleanup() -> None:
         # 任何原因離開 handler 都要清走這條連線，否則設備會一直顯示在線
         try:
@@ -610,33 +630,59 @@ async def device_websocket(
             logger.exception(f"❌ [MDM WS] 清理連線失敗 | 設備: {android_id}")
             ws_manager.disconnect(android_id, None, websocket)
 
+    async def _send_json(payload: dict) -> None:
+        if not _is_ws_connected(websocket):
+            raise WebSocketDisconnect(code=1000)
+        try:
+            await websocket.send_json(payload)
+        except RuntimeError as e:
+            if not _is_ws_connected(websocket) or "close message has been sent" in str(e):
+                raise WebSocketDisconnect(code=1000) from e
+            raise
+
     try:
+        await ws_manager.connect(websocket, android_id, db)
+        if not ws_manager.is_current(android_id, websocket):
+            _cleanup()
+            return
+
         await redis_manager.set_device_online(android_id, {
             "device_model": device.device_model,
             "os_version": device.os_version
         })
-        await websocket.send_json({
+        await _send_json({
             "type": "connected",
             "status": "success",
             "message": "Connected to V2 MDM WebSocket Service",
             "device_model": device.device_model,
             "timestamp": get_hkt_now().isoformat()
         })
+        if not ws_manager.is_current(android_id, websocket):
+            _cleanup()
+            return
         try:
             await flush_pending_commands(db, device)
         except Exception as e:
             logger.error(f"❌ [佇列補派異常] {android_id}: {e}")
+    except WebSocketDisconnect:
+        logger.info(f"🔌 [MDM WS] 連線初始化期間已中斷 | 設備: {android_id}")
+        _cleanup()
+        return
     except Exception:
         logger.exception(f"❌ [MDM WS] 連線初始化失敗 | 設備: {android_id}")
-        try:
-            await websocket.close(code=1011)
-        except Exception:
-            pass
+        if websocket.application_state == WebSocketState.CONNECTED:
+            try:
+                await websocket.close(code=1011)
+            except Exception:
+                pass
         _cleanup()
         return
     
     try:
         while True:
+            if not _is_ws_connected(websocket):
+                break
+
             data = await websocket.receive_text()
 
             if not data or not data.strip():
@@ -646,7 +692,7 @@ async def device_websocket(
                 message = json.loads(data)
             except json.JSONDecodeError:
                 logger.info(f"📥 [MDM WS 收到資料] 來自設備: {android_id} | 內容: {data}")
-                await websocket.send_json({"type": "error", "message": "Invalid JSON format"})
+                await _send_json({"type": "error", "message": "Invalid JSON format"})
                 continue
 
             # 心跳 ping 太頻繁，略過日誌；其他 type 照常輸出
@@ -654,7 +700,7 @@ async def device_websocket(
                 logger.info(f"📥 [MDM WS 收到資料] 來自設備: {android_id} | 內容: {data}")
 
             if message.get("type") == "ping":
-                await websocket.send_json({"type": "pong", "status": "success", "message": ""})
+                await _send_json({"type": "pong", "status": "success", "message": ""})
                 device.last_check_time = get_hkt_now()
                 db.commit()
 
@@ -667,7 +713,7 @@ async def device_websocket(
                 allowed, retry_after_ms = await redis_manager.check_status_rate_limit(android_id, cost=1)
                 if not allowed:
                     logger.warning(f"⛔ [rate_limit] 設備 {android_id} 超過限制，retry_after={retry_after_ms}ms")
-                    await websocket.send_json({
+                    await _send_json({
                         "type": "status_update_ack",
                         "status": "throttled",
                         "retry_after_ms": retry_after_ms,
@@ -866,7 +912,7 @@ async def device_websocket(
                         "updated_at": hkt_naive_to_iso(hkt_naive_now()),
                     }
 
-                await websocket.send_json({
+                await _send_json({
                     "type": "status_update_ack",
                     "status": "success",
                     "updated_at": get_hkt_now().isoformat()
@@ -901,7 +947,7 @@ async def device_websocket(
                         "battery": bat_level if bat_level is not None else device.battery_level,
                         "updated_at": hkt_naive_to_iso(hkt_naive_now()),
                     }
-                await websocket.send_json({
+                await _send_json({
                     "type": "charging_status_ack",
                     "status": "success",
                     "updated_at": get_hkt_now().isoformat(),
@@ -914,7 +960,7 @@ async def device_websocket(
                 MAX_BATCH = 200
 
                 if not isinstance(raw_items, list) or len(raw_items) == 0:
-                    await websocket.send_json({
+                    await _send_json({
                         "type": "status_update_batch_ack",
                         "status": "error",
                         "batch_id": batch_id,
@@ -923,7 +969,7 @@ async def device_websocket(
                     continue
 
                 if len(raw_items) > MAX_BATCH:
-                    await websocket.send_json({
+                    await _send_json({
                         "type": "status_update_batch_ack",
                         "status": "error",
                         "batch_id": batch_id,
@@ -935,7 +981,7 @@ async def device_websocket(
                 allowed, retry_after_ms = await redis_manager.check_status_rate_limit(android_id, cost=1)
                 if not allowed:
                     logger.warning(f"⛔ [rate_limit batch] 設備 {android_id} 超過限制，retry_after={retry_after_ms}ms")
-                    await websocket.send_json({
+                    await _send_json({
                         "type": "status_update_batch_ack",
                         "status": "throttled",
                         "batch_id": batch_id,
@@ -1151,7 +1197,7 @@ async def device_websocket(
 
                 logger.info(f"✅ [批次補送] 設備 {android_id} 共 {len(parsed_items)} 筆 (history {history_count}) batch_id={batch_id}")
 
-                await websocket.send_json({
+                await _send_json({
                     "type": "status_update_batch_ack",
                     "status": "success",
                     "batch_id": batch_id,
@@ -1292,13 +1338,13 @@ async def device_websocket(
                     await queue_or_send_command(db, device, cfg_payload, wait_for_ack=True)
                     logger.info(f"🚀 [sync_apps 預設設定補推] {android_id} | {target_app_id}")
 
-                await websocket.send_json({"type": "sync_apps_ack", "status": "success"})
+                await _send_json({"type": "sync_apps_ack", "status": "success"})
 
             elif message.get("type") == "sync_configs":
                 logger.info(f"📥 [MDM WS 取得所有 Config] 設備: {android_id}")
                 configs = db.execute(text("SELECT app_id, config_data FROM device_app_configs WHERE device_id = :d_id"), {"d_id": device.id}).fetchall()
                 result = {row.app_id: json.loads(row.config_data) for row in configs}
-                await websocket.send_json({
+                await _send_json({
                     "type": "sync_configs_result",
                     "status": "success",
                     "configs": result
@@ -1309,7 +1355,7 @@ async def device_websocket(
                 logger.info(f"📥 [MDM WS 取得單一 Config] 設備: {android_id} | App: {target_app}")
                 query = text("SELECT config_data FROM device_app_configs WHERE device_id = :d_id AND app_id = :a_id")
                 result = db.execute(query, {"d_id": device.id, "a_id": target_app}).first()
-                await websocket.send_json({
+                await _send_json({
                     "type": "get_config_result",
                     "app_id": target_app,
                     "status": "success",
@@ -1395,7 +1441,7 @@ async def device_websocket(
 
                 db.commit()
                 
-                await websocket.send_json({
+                await _send_json({
                     "type": f"report_{update_type}_ack", 
                     "status": "success", 
                     "app_id": app_id
@@ -1469,16 +1515,16 @@ async def device_websocket(
                                         tested_profile.test_status = "failed"
                                         tested_profile.last_test_message = res_msg or "連線失敗（已自動回滾）"
                         db.commit()
+                    except Exception as e:
+                        db.rollback()
+                        logger.error(f"❌ [MDM WS 指令回報錯誤] 設備 {android_id} : {e}")
+                    else:
                         logger.info(f"📝 [MDM WS 指令回報] 設備 {android_id} | 任務 {task_id} ({action}) | 狀態: {status}")
-                        
-                        await websocket.send_json({
+                        await _send_json({
                             "type": "command_result_ack",
                             "task_id": task_id,
                             "status": "success"
                         })
-                    except Exception as e:
-                        db.rollback()
-                        logger.error(f"❌ [MDM WS 指令回報錯誤] 設備 {android_id} : {e}")
 
             elif message.get("type") == "report_config":
                 target_app_id = message.get("app_id")
@@ -1497,16 +1543,16 @@ async def device_websocket(
                             "conf": config_json
                         })
                         db.commit()
-                        
-                        await websocket.send_json({
+                    except Exception as e:
+                        db.rollback()
+                        logger.error(f"❌ [Config 同步錯誤] 設備 {android_id} 更新設定失敗: {e}")
+                    else:
+                        await _send_json({
                             "type": "report_config_ack",
                             "app_id": target_app_id,
                             "status": "success"
                         })
                         logger.info(f"🔄 [Config 同步] 設備 {android_id} 已更新 {target_app_id} 的設定")
-                    except Exception as e:
-                        db.rollback()
-                        logger.error(f"❌ [Config 同步錯誤] 設備 {android_id} 更新設定失敗: {e}")
 
             elif message.get("type") == "screen_frame":
                 # MDM App 回傳的螢幕畫面
@@ -1553,19 +1599,30 @@ async def device_websocket(
                 await screen_stream_manager.send_error(android_id, error_msg)
                 
             elif message.get("type") == "heartbeat":
-                await websocket.send_json({"type": "heartbeat_ack"})
+                await _send_json({"type": "heartbeat_ack"})
                 device.last_check_time = get_hkt_now()
                 db.commit()
 
 
     except WebSocketDisconnect:
         pass
+    except RuntimeError as e:
+        if not _is_ws_connected(websocket) or "disconnect message has been received" in str(e) or "close message has been sent" in str(e):
+            logger.info(f"🔌 [MDM WS] 連線已關閉，結束 handler | 設備: {android_id}")
+        else:
+            logger.exception(f"❌ [MDM WS] handler 異常，關閉連線 | 設備: {android_id}")
+            if websocket.application_state == WebSocketState.CONNECTED:
+                try:
+                    await websocket.close(code=1011)  # 讓 App 知道要重連
+                except Exception:
+                    pass
     except Exception:
         logger.exception(f"❌ [MDM WS] handler 異常，關閉連線 | 設備: {android_id}")
-        try:
-            await websocket.close(code=1011)  # 讓 App 知道要重連
-        except Exception:
-            pass
+        if websocket.application_state == WebSocketState.CONNECTED:
+            try:
+                await websocket.close(code=1011)  # 讓 App 知道要重連
+            except Exception:
+                pass
     finally:
         _cleanup()
 

@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, status, Query, Body
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy import collate
@@ -183,6 +183,7 @@ async def get_users(
             "is_superuser": is_super,
             "last_login": u.last_login,
             "app_id": parsed_app_ids,
+            "app_id_is_null": (raw_app_id is None),
             "permission_level": perm_level,
             "is_normal_user": (perm_level == 0) and not is_super,
             "dept_id": dept.dept_id if dept else getattr(u, "dept_id", None),
@@ -503,9 +504,14 @@ async def create_user(
         if db.query(AdminUser).filter(AdminUser.email == user_email).first():
             raise HTTPException(status_code=400, detail="emailExists")
 
-    # app_id 陣列
-    front_app_ids = data.get("app_id", [])
-    db_app_id_value = json.dumps(front_app_ids) if isinstance(front_app_ids, list) else front_app_ids
+    # app_id 陣列（None 表示不限制 / NULL）
+    front_app_ids = data.get("app_id", None)
+    if front_app_ids is None:
+        db_app_id_value = None
+    elif isinstance(front_app_ids, list):
+        db_app_id_value = json.dumps(front_app_ids)
+    else:
+        db_app_id_value = front_app_ids
 
     # 解析部門 (優先 dept_id，相容 dept_code)
     resolved_dept = None
@@ -701,7 +707,7 @@ async def update_user_permission(
 @router.patch("/admin/users/{user_id}/AppPermissions")
 async def update_user_app_permissions(
     user_id: int,
-    app_ids: list[str],
+    app_ids: Optional[List[str]] = Body(None),
     db: Session = Depends(get_db),
     access: UserAccess = Depends(require_permission("users.manage")),
 ):
@@ -712,7 +718,10 @@ async def update_user_app_permissions(
     roles_by_id = {r.id: r for r in db.query(Role).all()}
     _check_manage_target_user(access, user, roles_by_id)
 
-    user.app_id = json.dumps(app_ids) if isinstance(app_ids, list) else app_ids
+    if app_ids is None:
+        user.app_id = None
+    else:
+        user.app_id = json.dumps(app_ids) if isinstance(app_ids, list) else app_ids
 
     db.commit()
     db.refresh(user)
@@ -720,6 +729,8 @@ async def update_user_app_permissions(
     return {
         "status": "success",
         "detail": "用戶 App 權限更新成功",
+        "app_id": None if app_ids is None else app_ids,
+        "app_id_is_null": (user.app_id is None),
         "permission_level": user.permission_level
     }
 
